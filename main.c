@@ -30,6 +30,8 @@
  *
  * The file is never overwritten when it cannot be read or parsed, and changes
  * made outside the app are reloaded before the app writes anything.
+ *
+ * SPDX-License-Identifier: MIT (see LICENSE)
  */
 #define _DEFAULT_SOURCE /* explicit_bzero, st_mtim */
 #include <gdk/gdkwayland.h>

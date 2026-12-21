@@ -9,6 +9,7 @@ A tray icon next to Klipper. One click opens it, another click copies.
 ![clang](https://img.shields.io/badge/built%20with-clang-282a36?style=flat-square&logo=llvm)
 ![KDE Plasma](https://img.shields.io/badge/KDE%20Plasma-6%20·%20Wayland-ff79c6?style=flat-square&logo=kde&logoColor=white)
 ![single file](https://img.shields.io/badge/main.c-single%20file-50fa7b?style=flat-square)
+![license](https://img.shields.io/badge/license-MIT-6272a4?style=flat-square)
 
 </div>
 
@@ -174,3 +175,11 @@ Everything lives in `main.c`, split into sections:
 make uninstall
 rm ~/.velloreg   # only if you also want to delete your registers
 ```
+
+## License
+
+[MIT](LICENSE).
+
+The Wayland interface tables in `main.c` are written from the protocol
+definitions of KDE's `org_kde_kwin_blur` ([plasma-wayland-protocols](https://invent.kde.org/libraries/plasma-wayland-protocols))
+and wlroots' `wlr-data-control` ([wlr-protocols](https://gitlab.freedesktop.org/wlroots/wlr-protocols)).
