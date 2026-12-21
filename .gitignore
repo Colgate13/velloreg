@@ -1,9 +1,9 @@
 # build outputs
-/veloreg
-/veloreg-debug
+/velloreg
+/velloreg-debug
 *.o
 *.plist
 
 # never commit a data file
-.veloreg
+.velloreg
 .clipboard

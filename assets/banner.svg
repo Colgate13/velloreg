@@ -26,9 +26,9 @@
   <!-- wordmark -->
   <g font-family="JetBrains Mono, Fira Code, DejaVu Sans Mono, ui-monospace, monospace">
     <text x="372" y="196" font-size="104" font-weight="700" letter-spacing="-2">
-      <tspan fill="#bd93f9">velo</tspan><tspan fill="#f8f8f2">reg</tspan><tspan fill="#ff79c6" dx="14">█</tspan>
+      <tspan fill="#bd93f9">vello</tspan><tspan fill="#f8f8f2">reg</tspan><tspan fill="#ff79c6" dx="14">█</tspan>
     </text>
-    <text x="378" y="256" font-size="25" fill="#6272a4">// registradores fixos para a área de transferência</text>
-    <text x="378" y="298" font-size="24" fill="#50fa7b">$ <tspan fill="#f8f8f2">veloreg --toggle</tspan></text>
+    <text x="378" y="256" font-size="25" fill="#6272a4">// pinned registers for your clipboard</text>
+    <text x="378" y="298" font-size="24" fill="#50fa7b">$ <tspan fill="#f8f8f2">velloreg --toggle</tspan></text>
   </g>
 </svg>

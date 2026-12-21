@@ -1,174 +1,176 @@
 <div align="center">
 
-<img src="assets/banner.svg" alt="veloreg" width="100%">
+<img src="assets/banner.svg" alt="velloreg" width="100%">
 
-**Registradores fixos para a área de transferência do KDE Plasma.**
-Um ícone na bandeja, ao lado do Klipper. Um clique abre, outro copia.
+**Pinned clipboard registers for KDE Plasma.**
+A tray icon next to Klipper. One click opens it, another click copies.
 
 ![C17](https://img.shields.io/badge/C-17-bd93f9?style=flat-square&logo=c&logoColor=white)
 ![clang](https://img.shields.io/badge/built%20with-clang-282a36?style=flat-square&logo=llvm)
 ![KDE Plasma](https://img.shields.io/badge/KDE%20Plasma-6%20·%20Wayland-ff79c6?style=flat-square&logo=kde&logoColor=white)
-![single file](https://img.shields.io/badge/main.c-um%20arquivo%20só-50fa7b?style=flat-square)
+![single file](https://img.shields.io/badge/main.c-single%20file-50fa7b?style=flat-square)
 
 </div>
 
----
+<table>
+  <tr>
+    <td align="center"><img src="assets/screenshots/list.png" width="290" alt="Register list"></td>
+    <td align="center"><img src="assets/screenshots/search.png" width="290" alt="Search"></td>
+    <td align="center"><img src="assets/screenshots/editor.png" width="290" alt="New secret register"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Your registers, with KWin blur.<br>Hover a row for its actions.</sub></td>
+    <td align="center"><sub>Type to filter, <kbd>Enter</kbd> copies.<br>Secrets are matched by name only.</sub></td>
+    <td align="center"><sub>Secret registers stay hidden<br>and out of Klipper's history.</sub></td>
+  </tr>
+</table>
+
+## The idea
+
+A CPU keeps what it uses all the time in **registers**: few, fixed, always at
+hand. `velloreg` does the same for your clipboard. Klipper keeps the history,
+which comes and goes. Registers `r0`, `r1`, `r2`… keep what you **always** need:
+emails, commands, addresses, tokens and passwords.
 
 ```text
-$ veloreg --list
-r0   texto     e-mail pessoal
-r1   texto     ssh produção
-r2   secreto   token da api
+$ velloreg --list
+r0   text     personal email
+r1   text     ssh prod
+r2   secret   github token
 ```
 
-## A ideia
+## Features
 
-Uma CPU guarda o que usa toda hora em **registradores**: poucos, fixos e sempre
-à mão. O `veloreg` faz o mesmo com a área de transferência. O Klipper fica com o
-histórico, que vai e vem. Os registradores `r0`, `r1`, `r2`… ficam com o que você
-**sempre** precisa: e-mails, comandos, endereços, tokens e senhas.
+- **Tray icon** next to Klipper <img src="assets/screenshots/tray.png" height="24" alt="tray icon">.
+  Click to open and close.
+- **Native Plasma popup**: anchored to the panel (layer-shell), rounded
+  corners, **KWin blur** and the Dracula palette.
+- **Search as you type** by name, content or register (`r2`).
+  <kbd>↓</kbd> moves to the list, <kbd>Enter</kbd> copies, <kbd>Esc</kbd> closes.
+- **Store, edit, reorder and delete** from the popup. Row actions appear on
+  hover, and delete asks for a second click.
+- **Secret registers**:
+  - shown as `••••••••`, and search never looks at their content;
+  - copied with the `x-kde-passwordManagerHint=secret` hint, so **Klipper
+    keeps them out of its history**;
+  - **cleared from the clipboard after 30 seconds**.
+- **One data file**: `~/.velloreg`, a JSON array with mode `600`. Edit it by
+  hand if you like; the popup reloads on its own.
+- **One source file**: `main.c`, C17, built with clang and hardened flags
+  (FORTIFY, stack protector, PIE, full RELRO).
 
-O Klipper só passou a fixar itens no Plasma 6.5. Este app nasceu no 6.3, e
-continua útil depois disso, porque separa o que é fixo do que é histórico e trata
-senhas de um jeito especial.
+## Requirements
 
-## Recursos
-
-- **Ícone na bandeja**, ao lado do Klipper. Clique para abrir e fechar.
-- **Popup nativo do Plasma**: colado ao painel (layer-shell), cantos
-  arredondados, **blur do KWin** e paleta Dracula.
-- **Busca enquanto digita**, por nome, conteúdo ou registrador (`r2`).
-  `↓` vai para a lista, `Enter` copia, `Esc` fecha.
-- **Gravar, editar, reordenar e apagar** pelo próprio popup. Os botões aparecem
-  ao passar o mouse, e apagar pede um segundo clique.
-- **Registradores secretos**:
-  - aparecem como `••••••••` e a busca não olha o conteúdo deles;
-  - são copiados com a dica `x-kde-passwordManagerHint=secret`, então o
-    **Klipper não guarda no histórico**;
-  - **saem da área de transferência depois de 30 segundos**.
-- **Um arquivo de dados só**: `~/.veloreg`, uma lista JSON com permissão `600`.
-  Você pode editar na mão; o popup recarrega sozinho.
-- **Um arquivo de código só**: `main.c`, C17, compilado com clang e endurecido
-  (FORTIFY, stack protector, PIE, RELRO).
-
-## Requisitos
-
-| | testado com |
+| | tested with |
 |---|---|
-| Sistema | Debian 13 (trixie) |
-| Desktop | KDE Plasma 6.3 em **Wayland** (KWin) |
-| Compilador | clang 19 |
-| Bibliotecas | GTK 3.24, gtk-layer-shell 0.9, json-glib 1.10, wayland-client 1.23 |
+| OS | Debian 13 (trixie) |
+| Desktop | KDE Plasma 6.3 on **Wayland** (KWin) |
+| Compiler | clang 19 |
+| Libraries | GTK 3.24, gtk-layer-shell 0.9, json-glib 1.10, wayland-client 1.23 |
 
-Deve funcionar em qualquer distro com Plasma 6 em Wayland. Em X11 ou em outro
-desktop, o app abre, mas sem o popup colado ao painel e sem o blur.
+It should work on any distro with Plasma 6 on Wayland. On X11 or another
+desktop it still runs, but without the panel-anchored popup and the blur.
 
-## Instalação
+## Install
 
 ```bash
-git clone https://github.com/Colgate13/veloreg.git
-cd veloreg
-make deps      # instala as dependências (Debian/Ubuntu, pede sudo)
-make install   # compila, instala em ~/.local/bin e liga no login
-veloreg &      # inicia agora (nos próximos logins inicia sozinho)
+git clone https://github.com/Colgate13/velloreg.git
+cd velloreg
+make deps      # install build dependencies (Debian/Ubuntu, uses sudo)
+make install   # build, install to ~/.local/bin and start at login
+velloreg &     # start it now (later logins start it automatically)
 ```
 
-Prefere que o binário instalado aponte para o checkout, para desenvolver? Use
-`make link` em vez de `make install`: ele cria um symlink em `~/.local/bin`.
+`make install` does three things:
 
-O `make install` faz três coisas:
+1. copies the binary to `~/.local/bin/velloreg`;
+2. installs the icons to `~/.local/share/icons/hicolor/scalable/apps/`;
+3. creates `~/.config/autostart/velloreg.desktop`, so it starts at login.
 
-1. copia o binário para `~/.local/bin/veloreg`;
-2. instala os ícones em `~/.local/share/icons/hicolor/scalable/apps/`;
-3. cria `~/.config/autostart/veloreg.desktop`, para iniciar no login.
+Use `make link` instead to symlink the binary to your checkout (handy while
+hacking on it), or `make install PREFIX=/opt/velloreg` to install elsewhere.
 
-Para instalar em outro lugar, use `make install PREFIX=/opt/veloreg`.
+## Usage
 
-## Uso
-
-| ação | como |
+| action | how |
 |---|---|
-| abrir / fechar | clique no ícone na bandeja, ou `veloreg --toggle` |
-| copiar | clique no registrador, ou busque e tecle `Enter` |
-| gravar novo | botão `+` |
-| editar / mover / apagar | passe o mouse sobre o registrador |
-| listar no terminal | `veloreg --list` (nunca mostra o conteúdo dos secretos) |
-| encerrar | `veloreg --quit` |
+| open / close | click the tray icon, or `velloreg --toggle` |
+| copy | click a register, or search and press <kbd>Enter</kbd> |
+| store a new one | the `+` button |
+| edit / move / delete | hover a register |
+| list from a terminal | `velloreg --list` (never prints secret contents) |
+| quit | `velloreg --quit` |
 
-Dica: em *Configurações do sistema → Atalhos*, crie um atalho para o comando
-`veloreg --toggle`. Sem um clique na bandeja, o popup abre no monitor principal.
+Tip: bind `velloreg --toggle` to a shortcut in *System Settings → Shortcuts*.
+Without a tray click to place it, the popup opens where it was last shown, or on
+the primary monitor.
 
-## O arquivo `~/.veloreg`
+## The `~/.velloreg` file
 
 ```json
 [
-  { "label": "e-mail pessoal", "text": "voce@exemplo.com", "secret": false },
-  { "label": "token da api",   "text": "tok_xxxxxxxx",     "secret": true }
+  { "label": "personal email", "text": "you@example.com", "secret": false },
+  { "label": "github token",   "text": "ghp_xxxxxxxx",    "secret": true }
 ]
 ```
 
-- `label` e `text` são texto; `secret` é `true` ou `false`.
-- O app grava de forma atômica (arquivo temporário, `fsync` e `rename`) e com
-  permissão `600`.
-- **Ele nunca sobrescreve um arquivo que não conseguiu ler.** Se o JSON estiver
-  inválido, se um campo tiver o tipo errado (por exemplo `"secret": "true"`, com
-  aspas), ou se houver um caractere nulo, o popup mostra o problema e não grava
-  nada até você corrigir.
-- Mudanças feitas por fora (editor, script, outra máquina) são recarregadas antes
-  de qualquer gravação. Se você estava editando um registrador que mudou por fora,
-  o seu texto é gravado como um registrador novo, e nada se perde.
+- `label` and `text` are strings; `secret` is `true` or `false`.
+- Writes are atomic (temp file, `fsync`, `rename`) with mode `600`.
+- **velloreg never overwrites a file it could not read.** If the JSON is
+  invalid, a field has the wrong type (for example `"secret": "true"` in
+  quotes) or there is a null character, the popup shows the problem and saves
+  nothing until you fix it.
+- Changes made elsewhere (an editor, a script, a sync tool) are reloaded before
+  anything is written. If the register you were editing changed underneath you,
+  your text is saved as a new register, so nothing is lost.
 
 > [!WARNING]
-> O conteúdo fica em **texto puro** no seu home, protegido só pela permissão
-> `600`. Para senhas importantes de verdade, use um gerenciador como o KeePassXC.
-> Não versione o `~/.veloreg` (o `.gitignore` deste projeto já o bloqueia).
+> Contents are stored in **plain text** in your home directory, protected only
+> by mode `600`. For passwords that really matter, use a password manager such
+> as KeePassXC. Never commit `~/.velloreg` anywhere.
 
-## Segurança
+## Security
 
-- Secretos: fora do histórico do Klipper, limpos da área de transferência em 30 s
-  e apagados da memória (`explicit_bzero`) quando não são mais necessários.
-- O processo se marca como não "dumpável" (`PR_SET_DUMPABLE=0`): sem core dump
-  e sem `ptrace` de outros processos do mesmo usuário.
-- A interface D-Bus da bandeja só abre e fecha o popup. Nada do conteúdo passa
-  pelo D-Bus.
-- A colagem é escrita sem bloquear a interface, então um programa que não lê o
-  pipe não trava o app.
+- Secrets stay out of Klipper's history, are cleared from the clipboard after
+  30 s and are wiped from memory (`explicit_bzero`) once no longer needed.
+- The process marks itself non-dumpable (`PR_SET_DUMPABLE=0`): no core dumps
+  and no `ptrace` from other processes of the same user.
+- The tray's D-Bus interface can only open and close the popup. No register
+  content ever goes over D-Bus.
+- Pastes are written without blocking the UI, so a client that never reads its
+  pipe cannot freeze the app.
 
-## Comandos do `make`
+## Make targets
 
 ```text
-make            compila ./veloreg (release, endurecido)
-make debug      compila ./veloreg-debug com ASan, UBSan e ganchos de teste
-make run        compila e roda em primeiro plano
-make deps       instala as dependências (apt)
-make install    instala em ~/.local/bin, ícones e autostart
-make link       igual, mas com symlink para este checkout
-make uninstall  remove binário, ícones e autostart (mantém o ~/.veloreg)
-make format     formata com clang-format (estilo LLVM)
-make lint       análise estática com clang --analyze
-make help       lista tudo
+make            build ./velloreg (release, hardened)
+make debug      build ./velloreg-debug with ASan, UBSan and test hooks
+make run        build and run in the foreground
+make deps       install build dependencies (apt)
+make install    install to ~/.local/bin, icons and autostart
+make link       same, but symlink the binary to this checkout
+make uninstall  remove binary, icons and autostart (keeps ~/.velloreg)
+make format     format with clang-format (LLVM style)
+make lint       static analysis with clang --analyze
+make help       list everything
 ```
 
-## Como funciona
+## How it works
 
-Tudo está no `main.c`, separado por seções:
+Everything lives in `main.c`, split into sections:
 
-| peça | como |
+| piece | how |
 |---|---|
-| ícone na bandeja | `StatusNotifierItem` implementado direto no GDBus |
-| popup | GTK 3 + `gtk-layer-shell`, posicionado pelas coordenadas do clique |
-| blur | protocolo `org_kde_kwin_blur` do KWin, com região de cantos arredondados |
-| copiar | protocolo `wlr-data-control` (o mesmo que o Klipper usa), com o GTK de reserva |
-| dados | `json-glib`, gravação atômica, `GFileMonitor` para recarregar |
-| instância única | `GApplication` (`com.veloware.veloreg`) |
+| tray icon | `StatusNotifierItem`, implemented directly on GDBus |
+| popup | GTK 3 + `gtk-layer-shell`, placed from the click coordinates |
+| blur | KWin's `org_kde_kwin_blur` protocol, with a rounded-corner region |
+| copy | `wlr-data-control` (the protocol Klipper uses), with GTK as a fallback |
+| data | `json-glib`, atomic writes, `GFileMonitor` to reload |
+| single instance | `GApplication` (`com.velloware.velloreg`) |
 
-## Desinstalar
+## Uninstall
 
 ```bash
 make uninstall
-rm ~/.veloreg   # só se quiser apagar também os seus registradores
+rm ~/.velloreg   # only if you also want to delete your registers
 ```
-
-<div align="center">
-<sub><b>velo</b>reg · um projeto <a href="https://github.com/Colgate13">Veloware</a></sub>
-</div>

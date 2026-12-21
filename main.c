@@ -1,5 +1,5 @@
 /*
- * veloreg - pinned clipboard registers for KDE Plasma.
+ * velloreg - pinned clipboard registers for KDE Plasma.
  *
  * A tiny companion to Klipper: the things you always need at hand (emails,
  * commands, addresses, passwords) live in "registers" r0, r1, r2... one click
@@ -8,21 +8,21 @@
  * Single file. Tray icon via StatusNotifierItem (D-Bus), a popup anchored to
  * the panel through layer-shell with KWin blur (org_kde_kwin_blur), copying via
  * wlr data-control (the protocol Klipper itself uses), and one JSON file for
- * storage: ~/.veloreg (mode 0600).
+ * storage: ~/.velloreg (mode 0600).
  *
  * Build:   make            (see Makefile; plain command below)
- *   clang -std=c17 -O2 -Wall -Wextra -Wpedantic -o veloreg main.c -lm \
+ *   clang -std=c17 -O2 -Wall -Wextra -Wpedantic -o velloreg main.c -lm \
  *     $(pkg-config --cflags --libs gtk+-3.0 gtk-layer-shell-0 \
  *       json-glib-1.0 wayland-client)
  *
  * Usage:
- *   veloreg              start in the tray (if already running: toggle popup)
- *   veloreg --toggle     toggle the popup
- *   veloreg --list       list registers (never prints secret contents)
- *   veloreg --quit       quit the running instance
- *   veloreg --version    print the version
+ *   velloreg              start in the tray (if already running: toggle popup)
+ *   velloreg --toggle     toggle the popup
+ *   velloreg --list       list registers (never prints secret contents)
+ *   velloreg --quit       quit the running instance
+ *   velloreg --version    print the version
  *
- * ~/.veloreg format:
+ * ~/.velloreg format:
  *   [ { "label": "Name", "text": "content", "secret": false }, ... ]
  * Secret registers show as dots, are copied with
  * x-kde-passwordManagerHint=secret (Klipper keeps them out of its history)
@@ -51,11 +51,11 @@
 #include <unistd.h>
 #include <wayland-client.h>
 
-#define APP_ID "com.veloware.veloreg"
-#define APP_NAME "veloreg"
+#define APP_ID "com.velloware.velloreg"
+#define APP_NAME "velloreg"
 #define APP_VERSION "1.0.0"
-#define STORE_NAME ".veloreg"
-#define TRAY_ICON "veloreg-tray"
+#define STORE_NAME ".velloreg"
+#define TRAY_ICON "velloreg-tray"
 #define WIN_W 400
 #define WIN_H 460
 #define RADIUS 12
@@ -199,7 +199,7 @@ typedef struct {
 typedef enum { READ_OK, READ_MISSING, READ_EMPTY, READ_BAD } ReadResult;
 
 static GPtrArray *items;      /* Item* */
-static char *store_path;      /* ~/.veloreg */
+static char *store_path;      /* ~/.velloreg */
 static gboolean store_broken; /* unreadable/invalid: never overwrite */
 static char *store_error;     /* why it is broken, for the UI */
 
@@ -271,7 +271,7 @@ static void set_broken(char *why) {
   store_broken = TRUE;
   g_free(store_error);
   store_error = why;
-  g_warning("veloreg: %s: %s; not overwriting it", store_path, why);
+  g_warning("velloreg: %s: %s; not overwriting it", store_path, why);
 }
 
 static void clear_broken(void) {
@@ -315,7 +315,7 @@ static ReadResult parse_store(const char *data, gsize len, GPtrArray *out,
     return READ_EMPTY;
   /* An embedded NUL would silently truncate a value on the next save. */
   if (memchr(data, '\0', len) || g_strstr_len(data, (gssize)len, "\\u0000")) {
-    *why = g_strdup("contém um caractere nulo (\\u0000)");
+    *why = g_strdup("contains a null character (\\u0000)");
     return READ_BAD;
   }
 
@@ -323,20 +323,20 @@ static ReadResult parse_store(const char *data, gsize len, GPtrArray *out,
   JsonParser *p = json_parser_new();
   GError *err = NULL;
   if (!json_parser_load_from_data(p, data, (gssize)len, &err)) {
-    *why = g_strdup("não é um JSON válido");
+    *why = g_strdup("is not valid JSON");
     g_error_free(err);
     r = READ_BAD;
   } else {
     JsonNode *root = json_parser_get_root(p);
     if (!root || !JSON_NODE_HOLDS_ARRAY(root)) {
-      *why = g_strdup("precisa ser uma lista JSON: [ ... ]");
+      *why = g_strdup("must be a JSON array: [ ... ]");
       r = READ_BAD;
     } else {
       JsonArray *a = json_node_get_array(root);
       for (guint k = 0; k < json_array_get_length(a) && r == READ_OK; k++) {
         JsonNode *n = json_array_get_element(a, k);
         if (!JSON_NODE_HOLDS_OBJECT(n)) {
-          *why = g_strdup_printf("o item %u não é um objeto { }", k);
+          *why = g_strdup_printf("item %u is not an object { }", k);
           r = READ_BAD;
           break;
         }
@@ -348,8 +348,8 @@ static ReadResult parse_store(const char *data, gsize len, GPtrArray *out,
         it->secret = member_secret(o, &bad);
         g_ptr_array_add(out, it);
         if (bad) {
-          *why = g_strdup_printf("o item %u tem um campo com tipo errado "
-                                 "(label e text são texto, secret é "
+          *why = g_strdup_printf("item %u has a field of the wrong type "
+                                 "(label and text are strings, secret is "
                                  "true/false)",
                                  k);
           r = READ_BAD;
@@ -370,7 +370,7 @@ static ReadResult store_read(GPtrArray *out, char **why) {
                        ? READ_MISSING
                        : READ_BAD;
     if (r == READ_BAD)
-      *why = g_strdup_printf("não consegui ler o arquivo (%s)", err->message);
+      *why = g_strdup_printf("could not read the file (%s)", err->message);
     g_error_free(err);
     return r;
   }
@@ -416,7 +416,7 @@ static gboolean store_save(void) {
       g_file_set_contents_full(store_path, data, (gssize)len,
                                G_FILE_SET_CONTENTS_CONSISTENT, 0600, &err);
   if (!ok) {
-    g_warning("veloreg: could not save %s: %s", store_path, err->message);
+    g_warning("velloreg: could not save %s: %s", store_path, err->message);
     g_error_free(err);
   }
   remember_disk_state();
@@ -459,6 +459,7 @@ static char *edit_orig_label;
 static gboolean edit_orig_secret;
 static gint64 last_hide;
 static int last_x = -1, last_y = -1;
+static int popup_gap = 4; /* distance from the panel */
 static gboolean reload_pending;
 static guint reload_timer, flash_timer, blur_retry, armed_timer;
 static int armed_delete = -1;
@@ -491,7 +492,7 @@ static void update_status(void) {
   gtk_style_context_remove_class(sc, "warn");
   char *s;
   if (store_broken)
-    s = g_strdup("arquivo com problema");
+    s = g_strdup("file has a problem");
   else if (gtk_entry_get_text(GTK_ENTRY(search))[0])
     s = g_strdup_printf("%u/%u reg", visible_rows(), items->len);
   else
@@ -564,13 +565,13 @@ static void on_store_changed(GFileMonitor *m, GFile *f, GFile *o,
 /* Call before any change: never write over edits made outside the app. */
 static gboolean store_ready_for_change(void) {
   if (store_broken) {
-    flash("~/.veloreg com problema: nada foi gravado");
+    flash("~/.velloreg has a problem: nothing saved");
     return FALSE;
   }
   if (reload_pending || disk_changed()) {
     store_reload();
     if (!store_broken)
-      flash("o arquivo mudou por fora: recarreguei, tente de novo");
+      flash("file changed on disk: reloaded, try again");
     return FALSE;
   }
   return TRUE;
@@ -833,7 +834,7 @@ static void blur_apply(void) {
   if (!blur_mgr || !wl_comp) {
     static gboolean warned;
     if (!warned)
-      g_message("veloreg: KWin blur is not available (is the Blur desktop "
+      g_message("velloreg: KWin blur is not available (is the Blur desktop "
                 "effect enabled?)");
     warned = TRUE;
     return;
@@ -927,7 +928,7 @@ static void place_popup(int x, int y, gboolean have_pos) {
   gtk_layer_set_anchor(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_BOTTOM, !top);
   gtk_layer_set_margin(
       GTK_WINDOW(win),
-      top ? GTK_LAYER_SHELL_EDGE_TOP : GTK_LAYER_SHELL_EDGE_BOTTOM, 4);
+      top ? GTK_LAYER_SHELL_EDGE_TOP : GTK_LAYER_SHELL_EDGE_BOTTOM, popup_gap);
 
   if (have_pos) {
     int left = x - g.x - WIN_W / 2;
@@ -1044,8 +1045,8 @@ static void on_delete(GtkButton *b, gpointer d) {
     armed_delete = (int)i;
     gtk_style_context_add_class(gtk_widget_get_style_context(GTK_WIDGET(b)),
                                 "armed");
-    gtk_widget_set_tooltip_text(GTK_WIDGET(b), "clique de novo para apagar");
-    flash("clique de novo para apagar");
+    gtk_widget_set_tooltip_text(GTK_WIDGET(b), "click again to delete");
+    flash("click again to delete");
     if (armed_timer)
       g_source_remove(armed_timer);
     armed_timer = g_timeout_add_seconds(3, disarm_delete, NULL);
@@ -1067,7 +1068,7 @@ static void on_move(GtkButton *b, gpointer d) {
   guint i = row_index(GTK_WIDGET(b));
   int dir = GPOINTER_TO_INT(d);
   if (gtk_entry_get_text(GTK_ENTRY(search))[0]) {
-    flash("limpe a busca para reordenar");
+    flash("clear the search to reorder");
     return;
   }
   if (!store_ready_for_change())
@@ -1127,7 +1128,7 @@ static GtkWidget *make_row(guint idx) {
   gtk_widget_set_valign(v, GTK_ALIGN_CENTER);
   char *o1 = NULL, *o2 = NULL;
   const char *title = it->label[0] ? it->label
-                      : it->secret ? "(sem nome)"
+                      : it->secret ? "(unnamed)"
                                    : first_line(it->text, &o1);
   GtkWidget *tl = gtk_label_new(title);
   gtk_label_set_xalign(GTK_LABEL(tl), 0);
@@ -1135,7 +1136,7 @@ static GtkWidget *make_row(guint idx) {
   gtk_style_context_add_class(gtk_widget_get_style_context(tl), "title");
   gtk_box_pack_start(GTK_BOX(v), tl, FALSE, FALSE, 0);
 
-  const char *prev = it->secret     ? "•••••••• · secreto"
+  const char *prev = it->secret     ? "•••••••• · secret"
                      : it->label[0] ? first_line(it->text, &o2)
                                     : NULL;
   if (prev && prev[0]) {
@@ -1152,20 +1153,20 @@ static GtkWidget *make_row(guint idx) {
   GtkWidget *acts = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_style_context_add_class(gtk_widget_get_style_context(acts), "actions");
   gtk_box_pack_start(GTK_BOX(acts),
-                     action_button("go-up", "subir", idx, G_CALLBACK(on_move),
+                     action_button("go-up", "move up", idx, G_CALLBACK(on_move),
                                    GINT_TO_POINTER(-1)),
                      FALSE, FALSE, 0);
   gtk_box_pack_start(GTK_BOX(acts),
-                     action_button("go-down", "descer", idx,
+                     action_button("go-down", "move down", idx,
                                    G_CALLBACK(on_move), GINT_TO_POINTER(1)),
                      FALSE, FALSE, 0);
   gtk_box_pack_start(
       GTK_BOX(acts),
-      action_button("document-edit", "editar", idx, G_CALLBACK(on_edit), NULL),
+      action_button("document-edit", "edit", idx, G_CALLBACK(on_edit), NULL),
       FALSE, FALSE, 0);
   gtk_box_pack_start(
       GTK_BOX(acts),
-      action_button("edit-delete", "apagar", idx, G_CALLBACK(on_delete), NULL),
+      action_button("edit-delete", "delete", idx, G_CALLBACK(on_delete), NULL),
       FALSE, FALSE, 0);
   gtk_box_pack_end(GTK_BOX(h), acts, FALSE, FALSE, 0);
 
@@ -1186,10 +1187,10 @@ static void rebuild_list(void) {
 
   char *msg =
       store_broken
-          ? g_strdup_printf("~/.veloreg está com problema:\n%s.\n\ncorrija o "
-                            "arquivo; nada será sobrescrito.",
+          ? g_strdup_printf("~/.velloreg has a problem:\n%s.\n\nfix the file; "
+                            "nothing will be overwritten.",
                             store_error ? store_error : "erro desconhecido")
-          : g_strdup("nenhum registrador ainda.\nclique em + para gravar o "
+          : g_strdup("no registers yet.\nclick + to store "
                      "r0.");
   gtk_label_set_text(GTK_LABEL(placeholder), msg);
   g_free(msg);
@@ -1278,8 +1279,8 @@ static void open_editor(int idx) {
   edit_orig_label = g_strdup(it ? it->label : "");
   edit_orig_secret = it ? it->secret : FALSE;
 
-  char *title = it ? g_strdup_printf("editar r%d", idx)
-                   : g_strdup_printf("novo registrador · r%u", items->len);
+  char *title = it ? g_strdup_printf("edit r%d", idx)
+                   : g_strdup_printf("new register · r%u", items->len);
   gtk_label_set_text(GTK_LABEL(ed_title), title);
   g_free(title);
   gtk_entry_set_text(GTK_ENTRY(ed_name), it ? it->label : "");
@@ -1331,11 +1332,11 @@ static void on_save(GtkButton *b, gpointer d) {
   }
   const char *problem = NULL;
   if (!content[0])
-    problem = "o conteúdo está vazio.";
+    problem = "the content is empty.";
   else if (secret && !name[0])
-    problem = "dê um nome ao registrador secreto.";
+    problem = "give the secret register a name.";
   else if (store_broken)
-    problem = "~/.veloreg está com problema; nada foi gravado.";
+    problem = "~/.velloreg has a problem; nothing was saved.";
   if (problem) {
     gtk_label_set_text(GTK_LABEL(ed_error), problem);
     wipe_free(content);
@@ -1349,7 +1350,7 @@ static void on_save(GtkButton *b, gpointer d) {
     store_reload();
     if (store_broken) {
       gtk_label_set_text(GTK_LABEL(ed_error),
-                         "~/.veloreg ficou com problema; nada foi gravado.");
+                         "~/.velloreg has a problem now; nothing was saved.");
       wipe_free(content);
       return;
     }
@@ -1379,9 +1380,9 @@ static void on_save(GtkButton *b, gpointer d) {
   rebuild_list();
   close_editor();
   if (!ok)
-    flash("não consegui gravar ~/.veloreg");
+    flash("could not save ~/.velloreg");
   else if (as_new)
-    flash("o original mudou por fora: gravei como novo");
+    flash("original changed on disk: saved as new");
 }
 
 static gboolean on_key(GtkWidget *w, GdkEventKey *ev, gpointer d) {
@@ -1406,9 +1407,9 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, gpointer d) {
   return FALSE;
 }
 
-/* ---- Look: Dracula palette, Veloware identity ---- */
+/* ---- Look: Dracula palette, Velloware identity ---- */
 static const char css[] =
-    "window.veloreg { background-color: transparent; }\n"
+    "window.velloreg { background-color: transparent; }\n"
     ".vr-frame { background-color: rgba(40,42,54,0.62); color: #f8f8f2;"
     "  border-radius: 12px; border: 1px solid rgba(189,147,249,0.30);"
     "  padding: 8px; }\n"
@@ -1458,7 +1459,7 @@ static void load_css(void) {
   GtkCssProvider *p = gtk_css_provider_new();
   GError *err = NULL;
   if (!gtk_css_provider_load_from_data(p, css, -1, &err)) {
-    g_warning("veloreg: CSS error: %s", err->message);
+    g_warning("velloreg: CSS error: %s", err->message);
     g_error_free(err);
   }
   gtk_style_context_add_provider_for_screen(
@@ -1486,7 +1487,7 @@ static void build_window(void) {
   gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
   gtk_window_set_skip_taskbar_hint(GTK_WINDOW(win), TRUE);
   gtk_window_set_skip_pager_hint(GTK_WINDOW(win), TRUE);
-  gtk_style_context_add_class(gtk_widget_get_style_context(win), "veloreg");
+  gtk_style_context_add_class(gtk_widget_get_style_context(win), "velloreg");
   GdkVisual *vis = gdk_screen_get_rgba_visual(gtk_widget_get_screen(win));
   if (vis)
     gtk_widget_set_visual(win, vis);
@@ -1514,12 +1515,12 @@ static void build_window(void) {
   GtkWidget *lp = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
   GtkWidget *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
   search = gtk_search_entry_new();
-  gtk_entry_set_placeholder_text(GTK_ENTRY(search), "buscar registrador…");
+  gtk_entry_set_placeholder_text(GTK_ENTRY(search), "search registers…");
   gtk_box_pack_start(GTK_BOX(hdr), search, TRUE, TRUE, 0);
-  gtk_box_pack_start(GTK_BOX(hdr),
-                     flat_icon_button("list-add", "gravar novo registrador",
-                                      G_CALLBACK(on_add)),
-                     FALSE, FALSE, 0);
+  gtk_box_pack_start(
+      GTK_BOX(hdr),
+      flat_icon_button("list-add", "store a new register", G_CALLBACK(on_add)),
+      FALSE, FALSE, 0);
   gtk_box_pack_start(GTK_BOX(lp), hdr, FALSE, FALSE, 0);
 
   GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
@@ -1556,8 +1557,7 @@ static void build_window(void) {
   gtk_box_pack_start(GTK_BOX(ep), ed_title, FALSE, FALSE, 0);
 
   ed_name = gtk_entry_new();
-  gtk_entry_set_placeholder_text(GTK_ENTRY(ed_name),
-                                 "nome (ex.: e-mail do trabalho)");
+  gtk_entry_set_placeholder_text(GTK_ENTRY(ed_name), "name (e.g. work email)");
   gtk_box_pack_start(GTK_BOX(ep), ed_name, FALSE, FALSE, 0);
 
   ed_content = gtk_stack_new();
@@ -1574,13 +1574,13 @@ static void build_window(void) {
   ed_pass = gtk_entry_new();
   gtk_entry_set_visibility(GTK_ENTRY(ed_pass), FALSE);
   gtk_entry_set_input_purpose(GTK_ENTRY(ed_pass), GTK_INPUT_PURPOSE_PASSWORD);
-  gtk_entry_set_placeholder_text(GTK_ENTRY(ed_pass), "senha / segredo");
+  gtk_entry_set_placeholder_text(GTK_ENTRY(ed_pass), "password / secret");
   gtk_box_pack_start(GTK_BOX(pbox), ed_pass, FALSE, FALSE, 0);
   gtk_stack_add_named(GTK_STACK(ed_content), pbox, "pass");
   gtk_box_pack_start(GTK_BOX(ep), ed_content, TRUE, TRUE, 0);
 
   ed_secret = gtk_check_button_new_with_label(
-      "secreto: oculto, fora do histórico do Klipper e some em 30 s");
+      "secret: hidden, kept out of Klipper history, cleared after 30 s");
   gtk_label_set_line_wrap(GTK_LABEL(gtk_bin_get_child(GTK_BIN(ed_secret))),
                           TRUE);
   g_signal_connect(ed_secret, "toggled", G_CALLBACK(on_secret_toggled), NULL);
@@ -1595,8 +1595,8 @@ static void build_window(void) {
 
   GtkWidget *btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   gtk_widget_set_halign(btns, GTK_ALIGN_END);
-  GtkWidget *bc = gtk_button_new_with_label("cancelar");
-  GtkWidget *bs = gtk_button_new_with_label("gravar");
+  GtkWidget *bc = gtk_button_new_with_label("cancel");
+  GtkWidget *bs = gtk_button_new_with_label("save");
   gtk_style_context_add_class(gtk_widget_get_style_context(bs),
                               "suggested-action");
   g_signal_connect(bc, "clicked", G_CALLBACK(on_cancel), NULL);
@@ -1611,7 +1611,7 @@ static void build_window(void) {
   gtk_style_context_add_class(gtk_widget_get_style_context(foot), "footer");
   GtkWidget *brand = gtk_label_new(NULL);
   gtk_label_set_markup(GTK_LABEL(brand),
-                       "<span foreground='#bd93f9' weight='bold'>velo</span>"
+                       "<span foreground='#bd93f9' weight='bold'>vello</span>"
                        "<span foreground='#f8f8f2' weight='bold'>reg</span>"
                        "<span foreground='#ff79c6'>_</span>");
   gtk_box_pack_start(GTK_BOX(foot), brand, FALSE, FALSE, 0);
@@ -1710,7 +1710,7 @@ static GVariant *sni_prop(GDBusConnection *c, const gchar *sender,
   if (!g_strcmp0(prop, "ToolTip"))
     return g_variant_new("(s@a(iiay)ss)", TRAY_ICON,
                          g_variant_new_array(G_VARIANT_TYPE("(iiay)"), NULL, 0),
-                         APP_NAME, "registradores fixos · clique para abrir");
+                         APP_NAME, "pinned registers · click to open");
   return NULL;
 }
 
@@ -1751,10 +1751,10 @@ static void print_items(GPtrArray *list, GApplicationCommandLine *cl) {
     Item *it = list->pdata[i];
     char *owned = NULL;
     const char *name = it->label[0] ? it->label
-                       : it->secret ? "(sem nome)"
+                       : it->secret ? "(unnamed)"
                                     : first_line(it->text, &owned);
     char *line = g_strdup_printf("r%u\t%s\t%s\n", i,
-                                 it->secret ? "secreto" : "texto", name);
+                                 it->secret ? "secret" : "text", name);
     if (cl)
       g_application_command_line_print(cl, "%s", line);
     else
@@ -1794,7 +1794,7 @@ static void on_startup(GApplication *a, gpointer d) {
     sni_start(c);
 }
 
-#ifdef VELOREG_TEST
+#ifdef VELLOREG_TEST
 /* Test hook (debug builds only): copy the Nth visible register. */
 static gboolean test_activate(gpointer d) {
   int n = GPOINTER_TO_INT(d), k = 0;
@@ -1820,19 +1820,36 @@ static GtkWidget *test_button(guint idx) {
 }
 
 static void test_step(const char *step) {
-  if (!g_strcmp0(step, "new")) {
-    show_popup(0, 0, FALSE);
+  /* at:X  margin:N  search:TEXT  select:N  new:NAME:SECRET  save  delN */
+  char **a = g_strsplit(step, ":", 3);
+  const char *cmd = a[0], *arg = a[0] ? a[1] : NULL;
+  if (!g_strcmp0(cmd, "at") && arg) {
+    show_popup((int)g_ascii_strtoll(arg, NULL, 10), 20, TRUE);
+  } else if (!g_strcmp0(cmd, "margin") && arg) {
+    popup_gap = (int)g_ascii_strtoll(arg, NULL, 10);
+  } else if (!g_strcmp0(cmd, "search") && arg) {
+    gtk_entry_set_text(GTK_ENTRY(search), arg);
+    gtk_editable_set_position(GTK_EDITABLE(search), -1);
+    gtk_list_box_invalidate_filter(GTK_LIST_BOX(listbox));
+    update_status();
+  } else if (!g_strcmp0(cmd, "select") && arg) {
+    GtkListBoxRow *r = gtk_list_box_get_row_at_index(
+        GTK_LIST_BOX(listbox), (int)g_ascii_strtoll(arg, NULL, 10));
+    if (r)
+      gtk_list_box_select_row(GTK_LIST_BOX(listbox), r);
+  } else if (!g_strcmp0(cmd, "new") && arg) {
     open_editor(-1);
-    gtk_entry_set_text(GTK_ENTRY(ed_name), "via editor");
+    gtk_entry_set_text(GTK_ENTRY(ed_name), arg);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ed_secret), TRUE);
-    gtk_entry_set_text(GTK_ENTRY(ed_pass), "segredo-do-editor");
-  } else if (!g_strcmp0(step, "save")) {
+    gtk_entry_set_text(GTK_ENTRY(ed_pass), a[2] ? a[2] : "secret");
+  } else if (!g_strcmp0(cmd, "save")) {
     on_save(NULL, NULL);
-  } else if (g_str_has_prefix(step, "del")) {
-    GtkWidget *b = test_button((guint)g_ascii_strtoull(step + 3, NULL, 10));
+  } else if (cmd && g_str_has_prefix(cmd, "del")) {
+    GtkWidget *b = test_button((guint)g_ascii_strtoull(cmd + 3, NULL, 10));
     on_delete(GTK_BUTTON(b), NULL);
     g_object_unref(b);
   }
+  g_strfreev(a);
 }
 #endif
 
@@ -1853,7 +1870,7 @@ static int on_cmdline(GApplication *a, GApplicationCommandLine *cl,
     print_items(items, cl);
     return 0;
   }
-#ifdef VELOREG_TEST
+#ifdef VELLOREG_TEST
   gint n = 0; /* 1-based: GApplication drops int options equal to 0 */
   if (g_variant_dict_lookup(o, "test-activate", "i", &n) && n >= 1) {
     show_popup(0, 0, FALSE);
@@ -1927,16 +1944,16 @@ int main(int argc, char **argv) {
 
   app = gtk_application_new(APP_ID, G_APPLICATION_HANDLES_COMMAND_LINE);
   const GOptionEntry opts[] = {
-      {"toggle", 't', 0, G_OPTION_ARG_NONE, NULL, "Abre/fecha a janela", NULL},
+      {"toggle", 't', 0, G_OPTION_ARG_NONE, NULL, "Toggle the popup", NULL},
       {"list", 'l', 0, G_OPTION_ARG_NONE, NULL,
-       "Lista os registradores (sem o conteúdo dos secretos)", NULL},
-      {"quit", 'q', 0, G_OPTION_ARG_NONE, NULL, "Encerra o veloreg", NULL},
-      {"version", 'v', 0, G_OPTION_ARG_NONE, NULL, "Mostra a versão", NULL},
-#ifdef VELOREG_TEST
+       "List registers (never prints secret contents)", NULL},
+      {"quit", 'q', 0, G_OPTION_ARG_NONE, NULL, "Quit velloreg", NULL},
+      {"version", 'v', 0, G_OPTION_ARG_NONE, NULL, "Print the version", NULL},
+#ifdef VELLOREG_TEST
       {"test-activate", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_INT, NULL,
        "Test hook: copy register N (1-based)", "N"},
       {"test-step", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_STRING, NULL,
-       "Test hook: new | save | delN", "STEP"},
+       "Test hook, see test_step()", "STEP"},
 #endif
       {NULL, 0, 0, 0, NULL, NULL, NULL},
   };

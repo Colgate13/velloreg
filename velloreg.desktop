@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=veloreg
+Name=velloreg
 Comment=Pinned clipboard registers next to Klipper
-Exec=@BINDIR@/veloreg
-Icon=veloreg
+Exec=@BINDIR@/velloreg
+Icon=velloreg
 Terminal=false
 NoDisplay=true
 X-KDE-autostart-phase=2
