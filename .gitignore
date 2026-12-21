@@ -1,0 +1,9 @@
+# build outputs
+/veloreg
+/veloreg-debug
+*.o
+*.plist
+
+# never commit a data file
+.veloreg
+.clipboard

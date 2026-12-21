@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2e3040"/>
+      <stop offset="1" stop-color="#191a21"/>
+    </linearGradient>
+    <linearGradient id="acc" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#bd93f9"/>
+      <stop offset="1" stop-color="#ff79c6"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)"/>
+  <rect x="6.75" y="6.75" width="114.5" height="114.5" rx="27.25" fill="none" stroke="#ffffff" stroke-opacity=".09" stroke-width="1.5"/>
+  <!-- registers -->
+  <rect x="44" y="33" width="54" height="13" rx="4" fill="none" stroke="#6272a4" stroke-width="3"/>
+  <rect x="42.5" y="57.5" width="57" height="13" rx="4" fill="url(#acc)"/>
+  <rect x="44" y="82" width="54" height="13" rx="4" fill="none" stroke="#6272a4" stroke-width="3"/>
+  <!-- cursor pointing at the pinned register -->
+  <path d="M24 55 L34 64 L24 73" fill="none" stroke="#50fa7b" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
