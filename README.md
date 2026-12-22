@@ -68,7 +68,7 @@ r4   files    q1 planning
   Things a password manager marks as secret are pinned as secret registers and
   never shown.
 - **Text, images and files**:
-  - images are kept as PNG (other formats are converted) and pasted back as
+  - images (PNG, or JPEG converted to PNG) are kept as PNG and pasted back as
     `image/png`;
   - files are kept as references (`file://` URIs) and pasted back as a file
     list, so <kbd>Ctrl</kbd>+<kbd>V</kbd> in Dolphin copies them again.
@@ -214,7 +214,9 @@ Shortcuts are not in this file: like every KDE app's, they live in
 - The clipboard is read only while the popup is open or when you pin. Content
   a password manager marks as secret is not read for the preview at all.
 - Reads from the clipboard never block the UI, give up after 3 s and stop at
-  the size limit (8 MiB by default).
+  the size limit (8 MiB by default). Image sizes are read from the file
+  header before anything is decoded, and images over 40 megapixels are not
+  previewed or pinned, so a tiny "decompression bomb" cannot eat the memory.
 - The process marks itself non-dumpable (`PR_SET_DUMPABLE=0`): no core dumps
   and no `ptrace` from other processes of the same user.
 - Nothing on D-Bus exposes register contents. The tray interface only opens

@@ -74,6 +74,11 @@
 #define POINTER_PLUGIN "velloreg-pointer"
 #define THUMB_W 56
 #define THUMB_H 40
+/* Largest image decoded for a preview: a tiny PNG or JPEG can claim
+ * 50000x50000 pixels and take gigabytes once decoded, so the size in its
+ * header is checked first. 40 MP is more than a screenshot of three 4K
+ * monitors. */
+#define MAX_PIXELS (40 * 1000 * 1000)
 
 /* ---- KWin blur protocol ---- */
 /* Hand-written from plasma-wayland-protocols/blur.xml (v1). */
@@ -595,6 +600,42 @@ static gboolean png_size(GBytes *b, int *w, int *h) {
   *w = (int)W;
   *h = (int)H;
   return TRUE;
+}
+
+/* Width and height from a JPEG's frame header, without decoding it. */
+static gboolean jpeg_size(const guint8 *d, gsize n, int *w, int *h) {
+  if (n < 4 || d[0] != 0xFF || d[1] != 0xD8)
+    return FALSE;
+  gsize i = 2;
+  while (i + 4 <= n) {
+    if (d[i] != 0xFF)
+      return FALSE;
+    guint8 m = d[i + 1];
+    if (m == 0xFF) { /* fill byte */
+      i++;
+      continue;
+    }
+    if (m == 0xD9 || m == 0xDA) /* end of image or start of scan: no frame */
+      return FALSE;
+    gsize len = (gsize)d[i + 2] << 8 | d[i + 3];
+    if (len < 2)
+      return FALSE;
+    gboolean sof =
+        m >= 0xC0 && m <= 0xCF && m != 0xC4 && m != 0xC8 && m != 0xCC;
+    if (sof) {
+      if (i + 9 > n || len < 7)
+        return FALSE;
+      *h = d[i + 5] << 8 | d[i + 6];
+      *w = d[i + 7] << 8 | d[i + 8];
+      return *w > 0 && *h > 0;
+    }
+    i += 2 + len;
+  }
+  return FALSE;
+}
+
+static gboolean pixels_ok(int w, int h) {
+  return w > 0 && h > 0 && (gint64)w * h <= MAX_PIXELS;
 }
 
 static gboolean valid_file_uri(const char *u) {
@@ -1549,6 +1590,7 @@ struct Fetch {
   int w, h;
   int stage;
   char *uri_mime, *image_mime, *text_mime;
+  gboolean too_big; /* an image whose header claims too many pixels */
   FetchDone done;
 };
 
@@ -1594,7 +1636,22 @@ static gboolean parse_uri_list(const guint8 *d, gsize n, char **out) {
 }
 
 static gboolean image_from(const guint8 *d, gsize n, Fetch *f) {
-  GdkPixbufLoader *l = gdk_pixbuf_loader_new();
+  /* PNG is kept as it is; JPEG is converted. Nothing is decoded before its
+   * header says it is small enough. */
+  int w = 0, h = 0;
+  GBytes *b = g_bytes_new_static(d, n);
+  gboolean png = png_size(b, &w, &h);
+  g_bytes_unref(b);
+  if (!png && !jpeg_size(d, n, &w, &h))
+    return FALSE;
+  if (!pixels_ok(w, h)) {
+    f->too_big = TRUE;
+    return FALSE;
+  }
+  GdkPixbufLoader *l =
+      gdk_pixbuf_loader_new_with_type(png ? "png" : "jpeg", NULL);
+  if (!l)
+    return FALSE;
   gboolean wrote = gdk_pixbuf_loader_write(l, d, n, NULL);
   gboolean closed = gdk_pixbuf_loader_close(l, NULL);
   GdkPixbuf *pb = wrote && closed ? gdk_pixbuf_loader_get_pixbuf(l) : NULL;
@@ -1674,7 +1731,8 @@ static void fetch_start(gboolean read_secret, FetchDone done) {
     f->uri_mime = g_strdup("text/uri-list");
   for (guint i = 0; i < sel_offer->mimes->len; i++) {
     const char *m = sel_offer->mimes->pdata[i];
-    if (!f->image_mime && g_str_has_prefix(m, "image/"))
+    if (!f->image_mime &&
+        (g_str_equal(m, "image/jpeg") || g_str_equal(m, "image/jpg")))
       f->image_mime = g_strdup(m);
     if (g_str_equal(m, "image/png")) {
       g_free(f->image_mime);
@@ -2275,8 +2333,9 @@ static const char *first_line(const char *s, char **owned) {
 
 /* PNG -> thumbnail at the window's scale, as a widget. */
 static GdkPixbuf *png_thumb(GBytes *png, int maxw, int maxh) {
-  if (!png)
-    return NULL;
+  int pw = 0, ph = 0;
+  if (!png || !png_size(png, &pw, &ph) || !pixels_ok(pw, ph))
+    return NULL; /* too big to decode: the row shows an icon instead */
   GdkPixbufLoader *l = gdk_pixbuf_loader_new_with_type("png", NULL);
   if (!l)
     return NULL;
@@ -2497,10 +2556,11 @@ static GtkWidget *make_row(guint idx) {
 
   if (it->kind == KIND_IMAGE && !it->secret) {
     GtkWidget *t = item_thumb(it);
-    if (t) {
-      gtk_widget_set_valign(t, GTK_ALIGN_CENTER);
-      gtk_box_pack_start(GTK_BOX(h), t, FALSE, FALSE, 0);
-    }
+    if (!t)
+      t = gtk_image_new_from_icon_name("image-x-generic-symbolic",
+                                       GTK_ICON_SIZE_LARGE_TOOLBAR);
+    gtk_widget_set_valign(t, GTK_ALIGN_CENTER);
+    gtk_box_pack_start(GTK_BOX(h), t, FALSE, FALSE, 0);
   } else if (it->kind == KIND_FILES) {
     GtkWidget *t = gtk_image_new_from_icon_name(
         count_lines(it->text) > 1 ? "folder-documents-symbolic"
@@ -2742,6 +2802,10 @@ static void clipbar_refresh(void) {
 }
 
 static void pin_fetch(Fetch *f) {
+  if (f->too_big && !f->text && !f->png) {
+    report("that image is too big to pin (over 40 megapixels)");
+    return;
+  }
   if (!f->found || (!f->text && !f->png)) {
     report(sel_offer ? "nothing to pin: no text, image or files on the "
                        "clipboard"
@@ -2846,6 +2910,10 @@ static void editor_media(Item *it) {
       gtk_image_set_from_surface(GTK_IMAGE(ed_media_img), cs);
       cairo_surface_destroy(cs);
       g_object_unref(pb);
+    } else {
+      gtk_image_set_from_icon_name(GTK_IMAGE(ed_media_img),
+                                   "image-x-generic-symbolic",
+                                   GTK_ICON_SIZE_DIALOG);
     }
   } else {
     gtk_image_set_from_icon_name(GTK_IMAGE(ed_media_img),
@@ -4891,6 +4959,17 @@ static void test_step(const char *step) {
     g_message("velloreg-test: shortcut %s %s", ok ? "ok" : "failed",
               why ? why : "");
     g_free(why);
+  } else if (!g_strcmp0(cmd, "image") && arg) {
+    gchar *d = NULL;
+    gsize n = 0;
+    Fetch f = {0};
+    if (g_file_get_contents(arg, &d, &n, NULL)) {
+      gboolean ok = image_from((const guint8 *)d, n, &f);
+      g_message("velloreg-test: image ok=%d %dx%d too_big=%d png=%zu", ok, f.w,
+                f.h, f.too_big, f.png ? g_bytes_get_size(f.png) : 0);
+      g_clear_pointer(&f.png, g_bytes_unref);
+    }
+    g_free(d);
   } else if (!g_strcmp0(cmd, "autostart") && arg) {
     char *why = NULL;
     gboolean ok = autostart_set(g_str_equal(arg, "1"), &why);
