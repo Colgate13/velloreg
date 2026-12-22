@@ -22,6 +22,8 @@ PREFIX    ?= $(HOME)/.local
 BINDIR    ?= $(PREFIX)/bin
 ICONDIR   ?= $(PREFIX)/share/icons/hicolor/scalable/apps
 AUTOSTART ?= $(HOME)/.config/autostart
+ICONS     := assets/velloreg.svg assets/velloreg-tray.svg \
+             assets/velloreg-tray-purple.svg assets/velloreg-tray-dark.svg
 
 WARN     := -Wall -Wextra -Wpedantic -Wshadow -Wformat=2 -Wstrict-prototypes
 HARDEN   := -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fstack-clash-protection \
@@ -94,7 +96,7 @@ link: all icons autostart
 icons:
 	$(call say,ICONS,$(ICONDIR))
 	$(Q)install -d $(ICONDIR)
-	$(Q)install -m 644 assets/velloreg.svg assets/velloreg-tray.svg $(ICONDIR)/
+	$(Q)install -m 644 $(ICONS) $(ICONDIR)/
 
 ## Start velloreg at login (~/.config/autostart/velloreg.desktop)
 autostart: velloreg.desktop
@@ -102,12 +104,12 @@ autostart: velloreg.desktop
 	$(Q)install -d $(AUTOSTART)
 	$(Q)sed 's|@BINDIR@|$(BINDIR)|g' velloreg.desktop > $(AUTOSTART)/velloreg.desktop
 
-## Remove binary, icons and autostart entry (keeps your ~/.velloreg)
+## Remove binary, icons and autostart entry (keeps ~/.velloreg and settings)
 uninstall:
 	$(call say,RM,$(BINDIR)/$(BIN) + icons + autostart)
 	$(Q)-$(BINDIR)/$(BIN) --quit 2>/dev/null || true
 	$(Q)rm -f $(BINDIR)/$(BIN) $(AUTOSTART)/velloreg.desktop \
-		$(ICONDIR)/velloreg.svg $(ICONDIR)/velloreg-tray.svg
+		$(addprefix $(ICONDIR)/,$(notdir $(ICONS)))
 
 ## Format main.c with clang-format (LLVM style, see .clang-format)
 format:

@@ -2,13 +2,15 @@
  * velloreg - pinned clipboard registers for KDE Plasma.
  *
  * A tiny companion to Klipper: the things you always need at hand (emails,
- * commands, addresses, passwords) live in "registers" r0, r1, r2... one click
- * away from the system tray.
+ * commands, addresses, passwords, screenshots, files) live in "registers"
+ * r0, r1, r2... one click or one shortcut away.
  *
- * Single file. Tray icon via StatusNotifierItem (D-Bus), a popup anchored to
- * the panel through layer-shell with KWin blur (org_kde_kwin_blur), copying via
- * wlr data-control (the protocol Klipper itself uses), and one JSON file for
- * storage: ~/.velloreg (mode 0600).
+ * Single file. Tray icon via StatusNotifierItem (D-Bus), a popup through
+ * layer-shell with KWin blur (org_kde_kwin_blur), the clipboard via wlr
+ * data-control (the protocol Klipper itself uses), global shortcuts via KDE's
+ * kglobalaccel, and two JSON files:
+ *   ~/.velloreg                     registers (mode 0600, path configurable)
+ *   ~/.config/velloreg/config.json  settings (also edited by the gear button)
  *
  * Build:   make            (see Makefile; plain command below)
  *   clang -std=c17 -O2 -Wall -Wextra -Wpedantic -o velloreg main.c -lm \
@@ -17,23 +19,29 @@
  *
  * Usage:
  *   velloreg              start in the tray (if already running: toggle popup)
- *   velloreg --toggle     toggle the popup
+ *   velloreg --toggle     toggle the popup next to the tray
+ *   velloreg --pointer    toggle the popup at the mouse pointer
+ *   velloreg --pin        pin what is on the clipboard now
+ *   velloreg --settings   open the settings window
  *   velloreg --list       list registers (never prints secret contents)
  *   velloreg --quit       quit the running instance
  *   velloreg --version    print the version
  *
- * ~/.velloreg format:
- *   [ { "label": "Name", "text": "content", "secret": false }, ... ]
+ * Registers file format:
+ *   [ { "label": "Name", "text": "content", "secret": false },
+ *     { "label": "Logo", "kind": "image", "png": "<base64>" },
+ *     { "label": "Docs", "kind": "files", "uris": [ "file:///..." ] } ]
  * Secret registers show as dots, are copied with
  * x-kde-passwordManagerHint=secret (Klipper keeps them out of its history)
- * and are cleared from the clipboard after 30 seconds.
+ * and are cleared from the clipboard after 30 seconds (configurable).
  *
- * The file is never overwritten when it cannot be read or parsed, and changes
- * made outside the app are reloaded before the app writes anything.
+ * The registers file is never overwritten when it cannot be read or parsed,
+ * and changes made outside the app are reloaded before the app writes.
  *
  * SPDX-License-Identifier: MIT (see LICENSE)
  */
 #define _DEFAULT_SOURCE /* explicit_bzero, st_mtim */
+#define _GNU_SOURCE     /* pipe2 */
 #include <gdk/gdkwayland.h>
 #include <gio/gio.h>
 #include <glib-unix.h>
@@ -43,6 +51,7 @@
 #include <gtk-layer-shell.h>
 #pragma GCC diagnostic pop
 #include <errno.h>
+#include <fcntl.h>
 #include <gtk/gtk.h>
 #include <json-glib/json-glib.h>
 #include <math.h>
@@ -54,16 +63,17 @@
 #include <wayland-client.h>
 
 #define APP_ID "com.velloware.velloreg"
+#define APP_PATH "/com/velloware/velloreg"
 #define APP_NAME "velloreg"
 #define APP_VERSION "1.0.0"
 #define STORE_NAME ".velloreg"
-#define TRAY_ICON "velloreg-tray"
-#define WIN_W 400
-#define WIN_H 460
-#define RADIUS 12
-#define SECRET_SECS 30
 #define RELOAD_DEBOUNCE_MS 300
 #define FLASH_SECS 4
+#define READ_TIMEOUT_MS 3000   /* longest wait for clipboard data */
+#define POINTER_TIMEOUT_MS 800 /* longest wait for KWin's pointer position */
+#define POINTER_PLUGIN "velloreg-pointer"
+#define THUMB_W 56
+#define THUMB_H 40
 
 /* ---- KWin blur protocol ---- */
 /* Hand-written from plasma-wayland-protocols/blur.xml (v1). */
@@ -191,17 +201,277 @@ static void reg_remove(void *d, struct wl_registry *r, uint32_t n) {
 static const struct wl_registry_listener reg_listener = {reg_global,
                                                          reg_remove};
 
+static void wipe_free(char *s) {
+  if (!s)
+    return;
+  explicit_bzero(s, strlen(s));
+  g_free(s);
+}
+
+/* ---- Settings: ~/.config/velloreg/config.json ---- */
+typedef struct {
+  char *store;     /* registers file, may start with ~/ */
+  char *tray_icon; /* icon theme name, or an image file path */
+  char *accent;    /* #rrggbb */
+  gboolean hide_after_copy, confirm_delete, show_clipboard, notify_pin, blur;
+  int secret_secs, max_item_mib, opacity, radius, width, height, gap;
+} Config;
+
+static Config cfg;
+
+typedef struct {
+  const char *key;
+  int *val;
+  int def, min, max;
+} IntOpt;
+typedef struct {
+  const char *key;
+  gboolean *val;
+  gboolean def;
+} BoolOpt;
+typedef struct {
+  const char *key;
+  char **val;
+  const char *def;
+} StrOpt;
+
+static const StrOpt str_opts[] = {
+    {"store", &cfg.store, "~/" STORE_NAME},
+    {"tray_icon", &cfg.tray_icon, "velloreg-tray"},
+    {"accent", &cfg.accent, "#bd93f9"},
+};
+static const BoolOpt bool_opts[] = {
+    {"close_after_copy", &cfg.hide_after_copy, TRUE},
+    {"confirm_delete", &cfg.confirm_delete, TRUE},
+    {"show_clipboard", &cfg.show_clipboard, TRUE},
+    {"notify_on_pin", &cfg.notify_pin, TRUE},
+    {"blur", &cfg.blur, TRUE},
+};
+static const IntOpt int_opts[] = {
+    {"secret_seconds", &cfg.secret_secs, 30, 5, 3600},
+    {"max_item_mib", &cfg.max_item_mib, 8, 1, 64},
+    {"opacity", &cfg.opacity, 62, 20, 100},
+    {"radius", &cfg.radius, 12, 0, 24},
+    {"width", &cfg.width, 400, 320, 900},
+    {"height", &cfg.height, 460, 300, 1000},
+    {"gap", &cfg.gap, 4, 0, 200},
+};
+
+static char *cfg_path;           /* ~/.config/velloreg/config.json */
+static char *cfg_problem;        /* why the file (or part of it) was not used */
+static char *cfg_last;           /* what we last read or wrote */
+static gboolean cfg_store_given; /* the file names a valid "store" */
+
+static void config_defaults(void) {
+  for (size_t i = 0; i < G_N_ELEMENTS(str_opts); i++) {
+    g_free(*str_opts[i].val);
+    *str_opts[i].val = g_strdup(str_opts[i].def);
+  }
+  for (size_t i = 0; i < G_N_ELEMENTS(bool_opts); i++)
+    *bool_opts[i].val = bool_opts[i].def;
+  for (size_t i = 0; i < G_N_ELEMENTS(int_opts); i++)
+    *int_opts[i].val = int_opts[i].def;
+}
+
+static gboolean valid_accent(const char *s) {
+  if (!s || strlen(s) != 7 || s[0] != '#')
+    return FALSE;
+  for (int i = 1; i < 7; i++)
+    if (!g_ascii_isxdigit(s[i]))
+      return FALSE;
+  return TRUE;
+}
+
+static gboolean holds(JsonNode *n, GType t) {
+  return n && JSON_NODE_HOLDS_VALUE(n) && json_node_get_value_type(n) == t;
+}
+
+/* A bad value falls back to its default; the rest of the file still counts. */
+static void config_parse(const char *data, gsize len) {
+  config_defaults();
+  cfg_store_given = FALSE;
+  g_clear_pointer(&cfg_problem, g_free);
+  JsonParser *p = json_parser_new();
+  GError *err = NULL;
+  JsonNode *root = NULL;
+  if (!json_parser_load_from_data(p, data, (gssize)len, &err)) {
+    cfg_problem = g_strdup_printf("is not valid JSON (%s)", err->message);
+    g_error_free(err);
+  } else if (!(root = json_parser_get_root(p)) ||
+             !JSON_NODE_HOLDS_OBJECT(root)) {
+    cfg_problem = g_strdup("must be a JSON object: { ... }");
+  } else {
+    JsonObject *o = json_node_get_object(root);
+    GString *bad = g_string_new(NULL);
+    for (size_t i = 0; i < G_N_ELEMENTS(str_opts); i++) {
+      JsonNode *n = json_object_get_member(o, str_opts[i].key);
+      if (!n)
+        continue;
+      const char *v = holds(n, G_TYPE_STRING) ? json_node_get_string(n) : NULL;
+      gboolean ok = v && v[0] && strlen(v) < 4096 &&
+                    (str_opts[i].val != &cfg.accent || valid_accent(v));
+      if (ok) {
+        g_free(*str_opts[i].val);
+        *str_opts[i].val = g_strdup(v);
+        cfg_store_given |= str_opts[i].val == &cfg.store;
+      } else {
+        g_string_append_printf(bad, "%s%s", bad->len ? ", " : "",
+                               str_opts[i].key);
+      }
+    }
+    for (size_t i = 0; i < G_N_ELEMENTS(bool_opts); i++) {
+      JsonNode *n = json_object_get_member(o, bool_opts[i].key);
+      if (!n)
+        continue;
+      if (holds(n, G_TYPE_BOOLEAN))
+        *bool_opts[i].val = json_node_get_boolean(n);
+      else
+        g_string_append_printf(bad, "%s%s", bad->len ? ", " : "",
+                               bool_opts[i].key);
+    }
+    for (size_t i = 0; i < G_N_ELEMENTS(int_opts); i++) {
+      JsonNode *n = json_object_get_member(o, int_opts[i].key);
+      if (!n)
+        continue;
+      gint64 v = holds(n, G_TYPE_INT64) ? json_node_get_int(n) : G_MININT64;
+      if (v >= int_opts[i].min && v <= int_opts[i].max)
+        *int_opts[i].val = (int)v;
+      else
+        g_string_append_printf(bad, "%s%s", bad->len ? ", " : "",
+                               int_opts[i].key);
+    }
+    if (bad->len)
+      cfg_problem = g_strdup_printf("has invalid values (%s); their defaults "
+                                    "are used",
+                                    bad->str);
+    g_string_free(bad, TRUE);
+  }
+  g_object_unref(p);
+  if (cfg_problem)
+    g_warning("velloreg: %s %s", cfg_path, cfg_problem);
+}
+
+/* TRUE when the file exists (whether or not it was usable). */
+static gboolean config_load(void) {
+  gchar *data = NULL;
+  gsize len = 0;
+  GError *err = NULL;
+  if (!g_file_get_contents(cfg_path, &data, &len, &err)) {
+    gboolean missing = g_error_matches(err, G_FILE_ERROR, G_FILE_ERROR_NOENT);
+    config_defaults();
+    g_clear_pointer(&cfg_problem, g_free);
+    if (!missing) {
+      cfg_problem = g_strdup_printf("could not be read (%s)", err->message);
+      g_warning("velloreg: %s %s", cfg_path, cfg_problem);
+    }
+    g_error_free(err);
+    g_clear_pointer(&cfg_last, g_free);
+    return !missing;
+  }
+  config_parse(data, len);
+  g_free(cfg_last);
+  cfg_last = data;
+  return TRUE;
+}
+
+static gboolean config_save(void) {
+  JsonBuilder *b = json_builder_new();
+  json_builder_begin_object(b);
+  for (size_t i = 0; i < G_N_ELEMENTS(str_opts); i++) {
+    json_builder_set_member_name(b, str_opts[i].key);
+    json_builder_add_string_value(b, *str_opts[i].val);
+  }
+  for (size_t i = 0; i < G_N_ELEMENTS(bool_opts); i++) {
+    json_builder_set_member_name(b, bool_opts[i].key);
+    json_builder_add_boolean_value(b, *bool_opts[i].val);
+  }
+  for (size_t i = 0; i < G_N_ELEMENTS(int_opts); i++) {
+    json_builder_set_member_name(b, int_opts[i].key);
+    json_builder_add_int_value(b, *int_opts[i].val);
+  }
+  json_builder_end_object(b);
+  JsonGenerator *g = json_generator_new();
+  JsonNode *root = json_builder_get_root(b);
+  json_generator_set_root(g, root);
+  json_generator_set_pretty(g, TRUE);
+  gchar *data = json_generator_to_data(g, NULL);
+  json_node_unref(root);
+  g_object_unref(g);
+  g_object_unref(b);
+
+  char *dir = g_path_get_dirname(cfg_path);
+  g_mkdir_with_parents(dir, 0700);
+  g_free(dir);
+  /* A file we could not use is kept aside, never silently replaced. */
+  if (cfg_problem && g_file_test(cfg_path, G_FILE_TEST_EXISTS)) {
+    char *bak = g_strconcat(cfg_path, ".broken", NULL);
+    g_rename(cfg_path, bak);
+    g_free(bak);
+  }
+  GError *err = NULL;
+  gboolean ok = g_file_set_contents_full(
+      cfg_path, data, -1, G_FILE_SET_CONTENTS_CONSISTENT, 0600, &err);
+  if (ok) {
+    g_free(cfg_last);
+    cfg_last = data;
+    g_clear_pointer(&cfg_problem, g_free);
+  } else {
+    g_warning("velloreg: could not save %s: %s", cfg_path, err->message);
+    g_error_free(err);
+    g_free(data);
+  }
+  return ok;
+}
+
+/* "~/x" or "/x" -> absolute, normalized path; anything else -> NULL. */
+static char *expand_path(const char *p) {
+  if (!p)
+    return NULL;
+  char *s = g_strstrip(g_strdup(p));
+  char *out = NULL;
+  if (g_str_equal(s, "~"))
+    out = g_strdup(g_get_home_dir());
+  else if (g_str_has_prefix(s, "~/"))
+    out = g_build_filename(g_get_home_dir(), s + 2, NULL);
+  else if (g_path_is_absolute(s))
+    out = g_strdup(s);
+  g_free(s);
+  if (out) {
+    char *c = g_canonicalize_filename(out, NULL);
+    g_free(out);
+    out = c;
+  }
+  return out;
+}
+
+/* /home/me/x -> ~/x, for display. */
+static char *tilde(const char *path) {
+  const char *home = g_get_home_dir();
+  size_t n = strlen(home);
+  if (strncmp(path, home, n) == 0 && path[n] == '/')
+    return g_strconcat("~", path + n, NULL);
+  return g_strdup(path);
+}
+
 /* ---- Data model ---- */
+typedef enum { KIND_TEXT, KIND_IMAGE, KIND_FILES } Kind;
+
 typedef struct {
   char *label;
-  char *text;
+  char *text;  /* text: the content; files: file:// URIs, one per line */
+  GBytes *png; /* image: PNG data */
+  int w, h;    /* image size */
   gboolean secret;
+  Kind kind;
+  GdkPixbuf *thumb; /* cached list thumbnail */
+  int thumb_scale;
 } Item;
 
 typedef enum { READ_OK, READ_MISSING, READ_EMPTY, READ_BAD } ReadResult;
 
 static GPtrArray *items;      /* Item* */
-static char *store_path;      /* ~/.velloreg */
+static char *store_path;      /* absolute path of the registers file */
+static char *store_shown;     /* the same with ~/ for messages */
 static gboolean store_broken; /* unreadable/invalid: never overwrite */
 static char *store_error;     /* why it is broken, for the UI */
 
@@ -214,22 +484,26 @@ static struct {
   off_t size;
 } disk_stamp;
 
-static void wipe_free(char *s) {
-  if (!s)
-    return;
-  explicit_bzero(s, strlen(s));
-  g_free(s);
-}
-
 static void item_free(gpointer p) {
   Item *it = p;
   g_free(it->label);
   wipe_free(it->text);
+  if (it->png)
+    g_bytes_unref(it->png);
+  if (it->thumb)
+    g_object_unref(it->thumb);
   g_free(it);
 }
 
 static GPtrArray *new_items(void) {
   return g_ptr_array_new_with_free_func(item_free);
+}
+
+static void set_store_path(char *path) {
+  g_free(store_path);
+  store_path = path;
+  g_free(store_shown);
+  store_shown = tilde(path);
 }
 
 static gboolean stat_store(struct stat *sb) {
@@ -286,8 +560,7 @@ static const char *member_string(JsonObject *o, const char *name,
   JsonNode *n = json_object_get_member(o, name);
   if (!n || JSON_NODE_HOLDS_NULL(n))
     return "";
-  if (!JSON_NODE_HOLDS_VALUE(n) ||
-      json_node_get_value_type(n) != G_TYPE_STRING) {
+  if (!holds(n, G_TYPE_STRING)) {
     *bad = TRUE;
     return "";
   }
@@ -300,12 +573,95 @@ static gboolean member_secret(JsonObject *o, gboolean *bad) {
   JsonNode *n = json_object_get_member(o, "secret");
   if (!n || JSON_NODE_HOLDS_NULL(n))
     return FALSE;
-  if (!JSON_NODE_HOLDS_VALUE(n) ||
-      json_node_get_value_type(n) != G_TYPE_BOOLEAN) {
+  if (!holds(n, G_TYPE_BOOLEAN)) {
     *bad = TRUE;
     return TRUE;
   }
   return json_node_get_boolean(n);
+}
+
+static gboolean png_size(GBytes *b, int *w, int *h) {
+  static const guint8 sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
+  gsize n = 0;
+  const guint8 *d = b ? g_bytes_get_data(b, &n) : NULL;
+  if (!d || n < 24 || memcmp(d, sig, 8) != 0 || memcmp(d + 12, "IHDR", 4) != 0)
+    return FALSE;
+  guint32 W =
+      (guint32)d[16] << 24 | (guint32)d[17] << 16 | (guint32)d[18] << 8 | d[19];
+  guint32 H =
+      (guint32)d[20] << 24 | (guint32)d[21] << 16 | (guint32)d[22] << 8 | d[23];
+  if (!W || !H || W > 100000 || H > 100000)
+    return FALSE;
+  *w = (int)W;
+  *h = (int)H;
+  return TRUE;
+}
+
+static gboolean valid_file_uri(const char *u) {
+  if (!g_str_has_prefix(u, "file:///") || strpbrk(u, "\r\n"))
+    return FALSE;
+  char *p = g_filename_from_uri(u, NULL, NULL);
+  gboolean ok = p != NULL;
+  g_free(p);
+  return ok;
+}
+
+/* Fills *it; returns NULL when the item is fine, or what is wrong with it. */
+static const char *parse_item(JsonObject *o, Item *it) {
+  gboolean bad = FALSE;
+  it->label = g_strdup(member_string(o, "label", &bad));
+  it->secret = member_secret(o, &bad);
+  const char *kind = member_string(o, "kind", &bad);
+  if (bad)
+    return "has a field of the wrong type (label, text and kind are strings, "
+           "secret is true/false)";
+
+  if (!kind[0] || g_str_equal(kind, "text")) {
+    it->kind = KIND_TEXT;
+    it->text = g_strdup(member_string(o, "text", &bad));
+    return bad ? "has a \"text\" that is not a string" : NULL;
+  }
+  it->text = g_strdup("");
+  if (g_str_equal(kind, "image")) {
+    it->kind = KIND_IMAGE;
+    const char *b64 = member_string(o, "png", &bad);
+    gsize n = 0;
+    guchar *raw = !bad && b64[0] ? g_base64_decode(b64, &n) : NULL;
+    if (!raw || !n) {
+      g_free(raw);
+      return "is an image without \"png\" data";
+    }
+    it->png = g_bytes_new_take(raw, n);
+    return png_size(it->png, &it->w, &it->h)
+               ? NULL
+               : "has \"png\" data that is not a PNG image";
+  }
+  if (g_str_equal(kind, "files")) {
+    it->kind = KIND_FILES;
+    JsonNode *n = json_object_get_member(o, "uris");
+    if (!n || !JSON_NODE_HOLDS_ARRAY(n))
+      return "is a files register without a \"uris\" list";
+    JsonArray *a = json_node_get_array(n);
+    guint len = json_array_get_length(a);
+    if (!len)
+      return "has an empty \"uris\" list";
+    GString *s = g_string_new(NULL);
+    for (guint i = 0; i < len; i++) {
+      JsonNode *e = json_array_get_element(a, i);
+      const char *u = holds(e, G_TYPE_STRING) ? json_node_get_string(e) : NULL;
+      if (!u || !valid_file_uri(u)) {
+        g_string_free(s, TRUE);
+        return "has a \"uris\" entry that is not a file:// URI";
+      }
+      if (s->len)
+        g_string_append_c(s, '\n');
+      g_string_append(s, u);
+    }
+    g_free(it->text);
+    it->text = g_string_free(s, FALSE);
+    return NULL;
+  }
+  return "has an unknown \"kind\" (use text, image or files)";
 }
 
 static ReadResult parse_store(const char *data, gsize len, GPtrArray *out,
@@ -342,18 +698,11 @@ static ReadResult parse_store(const char *data, gsize len, GPtrArray *out,
           r = READ_BAD;
           break;
         }
-        JsonObject *o = json_node_get_object(n);
-        gboolean bad = FALSE;
         Item *it = g_new0(Item, 1);
-        it->label = g_strdup(member_string(o, "label", &bad));
-        it->text = g_strdup(member_string(o, "text", &bad));
-        it->secret = member_secret(o, &bad);
+        const char *problem = parse_item(json_node_get_object(n), it);
         g_ptr_array_add(out, it);
-        if (bad) {
-          *why = g_strdup_printf("item %u has a field of the wrong type "
-                                 "(label and text are strings, secret is "
-                                 "true/false)",
-                                 k);
+        if (problem) {
+          *why = g_strdup_printf("item %u %s", k, problem);
           r = READ_BAD;
         }
       }
@@ -363,11 +712,11 @@ static ReadResult parse_store(const char *data, gsize len, GPtrArray *out,
   return r;
 }
 
-static ReadResult store_read(GPtrArray *out, char **why) {
+static ReadResult store_read_at(const char *path, GPtrArray *out, char **why) {
   gchar *data = NULL;
   gsize len = 0;
   GError *err = NULL;
-  if (!g_file_get_contents(store_path, &data, &len, &err)) {
+  if (!g_file_get_contents(path, &data, &len, &err)) {
     ReadResult r = g_error_matches(err, G_FILE_ERROR, G_FILE_ERROR_NOENT)
                        ? READ_MISSING
                        : READ_BAD;
@@ -380,6 +729,10 @@ static ReadResult store_read(GPtrArray *out, char **why) {
   explicit_bzero(data, len);
   g_free(data);
   return r;
+}
+
+static ReadResult store_read(GPtrArray *out, char **why) {
+  return store_read_at(store_path, out, why);
 }
 
 static void replace_items(GPtrArray *fresh) {
@@ -397,8 +750,30 @@ static gboolean store_save(void) {
     json_builder_begin_object(b);
     json_builder_set_member_name(b, "label");
     json_builder_add_string_value(b, it->label);
-    json_builder_set_member_name(b, "text");
-    json_builder_add_string_value(b, it->text);
+    if (it->kind == KIND_IMAGE) {
+      gsize n = 0;
+      const guchar *d = g_bytes_get_data(it->png, &n);
+      char *b64 = g_base64_encode(d, n);
+      json_builder_set_member_name(b, "kind");
+      json_builder_add_string_value(b, "image");
+      json_builder_set_member_name(b, "png");
+      json_builder_add_string_value(b, b64);
+      g_free(b64);
+    } else if (it->kind == KIND_FILES) {
+      json_builder_set_member_name(b, "kind");
+      json_builder_add_string_value(b, "files");
+      json_builder_set_member_name(b, "uris");
+      json_builder_begin_array(b);
+      char **v = g_strsplit(it->text, "\n", -1);
+      for (char **u = v; *u; u++)
+        if (**u)
+          json_builder_add_string_value(b, *u);
+      g_strfreev(v);
+      json_builder_end_array(b);
+    } else {
+      json_builder_set_member_name(b, "text");
+      json_builder_add_string_value(b, it->text);
+    }
     json_builder_set_member_name(b, "secret");
     json_builder_add_boolean_value(b, it->secret);
     json_builder_end_object(b);
@@ -451,27 +826,87 @@ static void store_init(void) {
   remember_disk_state();
 }
 
+/* "file:///a\nfile:///b" as text/uri-list, GNOME's copied-files list, or
+ * plain paths (for text targets). */
+typedef enum { URIS_LIST, URIS_GNOME, URIS_PATHS } UriForm;
+
+static char *uris_as(const char *uris, UriForm f) {
+  char **v = g_strsplit(uris, "\n", -1);
+  GString *s = g_string_new(f == URIS_GNOME ? "copy" : NULL);
+  for (char **u = v; *u; u++) {
+    if (!**u)
+      continue;
+    if (f == URIS_LIST) {
+      g_string_append(s, *u);
+      g_string_append(s, "\r\n");
+    } else if (f == URIS_GNOME) {
+      g_string_append_c(s, '\n');
+      g_string_append(s, *u);
+    } else {
+      char *path = g_filename_from_uri(*u, NULL, NULL);
+      if (s->len)
+        g_string_append_c(s, '\n');
+      g_string_append(s, path ? path : *u);
+      g_free(path);
+    }
+  }
+  g_strfreev(v);
+  return g_string_free(s, FALSE);
+}
+
+static guint count_lines(const char *s) {
+  guint n = s[0] ? 1 : 0;
+  for (; *s; s++)
+    if (*s == '\n')
+      n++;
+  return n;
+}
+
+static gboolean same_content(const Item *it, Kind kind, const char *text,
+                             GBytes *png) {
+  if (it->kind != kind)
+    return FALSE;
+  if (kind == KIND_IMAGE)
+    return it->png && png && g_bytes_equal(it->png, png);
+  return text && g_strcmp0(it->text, text) == 0;
+}
+
 /* ---- UI state ---- */
+typedef enum { PLACE_TRAY, PLACE_POINTER, PLACE_CENTER } Place;
+
 static GtkApplication *app;
-static GtkWidget *win, *stack, *search, *listbox, *placeholder, *status_lbl;
+static GDBusConnection *bus;
+static GtkWidget *win, *frame, *stack, *search, *listbox, *placeholder,
+    *status_lbl, *brand_lbl;
+static GtkWidget *clipbar, *clip_icon, *clip_prev, *clip_hint;
 static GtkWidget *ed_title, *ed_name, *ed_text, *ed_pass, *ed_secret,
-    *ed_content, *ed_error;
+    *ed_content, *ed_error, *ed_media_img, *ed_media_lbl;
 static int editing = -1; /* -1 = new register */
+static Kind edit_kind;
 static char *edit_orig_label;
 static gboolean edit_orig_secret;
+static char *edit_media_text; /* image/files content kept for "save as new" */
+static GBytes *edit_media_png;
 static gint64 last_hide;
 static int last_x = -1, last_y = -1;
-static int popup_gap = 4; /* distance from the panel */
 static gboolean reload_pending;
 static guint reload_timer, flash_timer, blur_retry, armed_timer;
 static int armed_delete = -1;
+static GFileMonitor *store_mon;
 
 static void rebuild_list(void);
 static void hide_popup(void);
+static void clipbar_refresh(void);
+static void settings_sync(void);
+static void notify(const char *body);
 
 static gboolean editor_open(void) {
   return g_strcmp0(gtk_stack_get_visible_child_name(GTK_STACK(stack)),
                    "edit") == 0;
+}
+
+static gboolean popup_visible(void) {
+  return win && gtk_widget_get_visible(win);
 }
 
 /* ---- Footer status ---- */
@@ -516,6 +951,15 @@ static void flash(const char *msg) {
   gtk_label_set_text(GTK_LABEL(status_lbl), msg);
   gtk_style_context_add_class(gtk_widget_get_style_context(status_lbl), "warn");
   flash_timer = g_timeout_add_seconds(FLASH_SECS, flash_end, NULL);
+}
+
+/* In the popup when it is open, as a notification otherwise. */
+static void report(const char *msg) {
+  if (popup_visible())
+    flash(msg);
+  else if (cfg.notify_pin)
+    notify(msg);
+  g_message("velloreg: %s", msg);
 }
 
 /* ---- Reloading changes made outside the app ---- */
@@ -564,10 +1008,24 @@ static void on_store_changed(GFileMonitor *m, GFile *f, GFile *o,
   reload_timer = g_timeout_add(RELOAD_DEBOUNCE_MS, reload_due, NULL);
 }
 
+static void store_watch(void) {
+  if (store_mon) {
+    g_file_monitor_cancel(store_mon);
+    g_object_unref(store_mon);
+  }
+  GFile *f = g_file_new_for_path(store_path);
+  store_mon = g_file_monitor_file(f, G_FILE_MONITOR_WATCH_MOVES, NULL, NULL);
+  if (store_mon)
+    g_signal_connect(store_mon, "changed", G_CALLBACK(on_store_changed), NULL);
+  g_object_unref(f);
+}
+
 /* Call before any change: never write over edits made outside the app. */
 static gboolean store_ready_for_change(void) {
   if (store_broken) {
-    flash("~/.velloreg has a problem: nothing saved");
+    char *m = g_strdup_printf("%s has a problem: nothing saved", store_shown);
+    flash(m);
+    g_free(m);
     return FALSE;
   }
   if (reload_pending || disk_changed()) {
@@ -579,34 +1037,130 @@ static gboolean store_ready_for_change(void) {
   return TRUE;
 }
 
-/* ---- Clipboard ---- */
-static char *clip_text;
-static gboolean clip_secret;
+/* Point velloreg at another registers file. An existing file is used as it
+ * is; a missing one receives the current registers (moved, not copied). */
+static gboolean switch_store(const char *typed, char **msg) {
+  char *np = expand_path(typed);
+  if (!np) {
+    *msg = g_strdup("use an absolute path, or one that starts with ~/");
+    return FALSE;
+  }
+  if (g_str_equal(np, store_path)) {
+    g_free(np);
+    *msg = g_strdup("already using this file");
+    return TRUE;
+  }
+  char *dir = g_path_get_dirname(np);
+  gboolean dir_ok = g_file_test(dir, G_FILE_TEST_IS_DIR);
+  g_free(dir);
+  if (!dir_ok) {
+    g_free(np);
+    *msg = g_strdup("that folder does not exist");
+    return FALSE;
+  }
+
+  struct stat sb;
+  if (lstat(np, &sb) == 0) {
+    if (!S_ISREG(sb.st_mode)) {
+      g_free(np);
+      *msg = g_strdup("that is not a regular file (symlinks are not followed)");
+      return FALSE;
+    }
+    GPtrArray *fresh = new_items();
+    char *why = NULL;
+    if (store_read_at(np, fresh, &why) == READ_BAD) {
+      *msg = g_strdup_printf("that file %s; nothing changed", why);
+      g_free(why);
+      g_ptr_array_unref(fresh);
+      g_free(np);
+      return FALSE;
+    }
+    set_store_path(np);
+    replace_items(fresh);
+    clear_broken();
+    reload_pending = FALSE;
+    *msg =
+        g_strdup_printf("now using %s (%u registers)", store_shown, items->len);
+  } else if (errno == ENOENT) {
+    if (store_broken) {
+      g_free(np);
+      *msg = g_strdup("the current file has a problem: fix it first, or pick "
+                      "a file that exists");
+      return FALSE;
+    }
+    if (reload_pending || disk_changed())
+      store_reload();
+    char *old = g_strdup(store_path);
+    struct stat ob;
+    gboolean had = lstat(old, &ob) == 0 && S_ISREG(ob.st_mode);
+    set_store_path(np);
+    gboolean ok = had && rename(old, store_path) == 0;
+    if (!ok) { /* other filesystem, or no old file: write, then remove */
+      ok = store_save();
+      if (ok && had)
+        g_unlink(old);
+    }
+    if (!ok) {
+      set_store_path(old);
+      *msg = g_strdup("could not write there; nothing changed");
+      return FALSE;
+    }
+    g_free(old);
+    *msg = g_strdup_printf("moved %u registers to %s", items->len, store_shown);
+  } else {
+    *msg = g_strdup_printf("cannot use that path (%s)", g_strerror(errno));
+    g_free(np);
+    return FALSE;
+  }
+  fix_permissions();
+  remember_disk_state();
+  store_watch();
+  g_free(cfg.store);
+  cfg.store = g_strdup(store_shown);
+  config_save();
+  rebuild_list();
+  return TRUE;
+}
+
+/* ---- Clipboard: what we serve ---- */
+static struct {
+  Kind kind;
+  char *text; /* text, or URIs one per line */
+  GBytes *png;
+  gboolean secret;
+} clip;
 static guint clip_timer;
+
+static gboolean clip_live(void) { return clip.text || clip.png; }
+
+static void clip_drop(void) {
+  wipe_free(clip.text);
+  clip.text = NULL;
+  g_clear_pointer(&clip.png, g_bytes_unref);
+  clip.secret = FALSE;
+  clip.kind = KIND_TEXT;
+}
 
 static void clip_get(GtkClipboard *cb, GtkSelectionData *sd, guint info,
                      gpointer d) {
   (void)cb;
   (void)d;
-  if (!clip_text)
+  if (!clip.text)
     return;
   if (info == 1)
     gtk_selection_data_set(sd, gtk_selection_data_get_target(sd), 8,
                            (const guchar *)"secret", 6);
   else
-    gtk_selection_data_set_text(sd, clip_text, -1);
+    gtk_selection_data_set_text(sd, clip.text, -1);
 }
 
 static void clip_clear(GtkClipboard *cb, gpointer d) {
   (void)cb;
   (void)d;
-  wipe_free(clip_text);
-  clip_text = NULL;
-  clip_secret = FALSE;
+  clip_drop();
 }
 
-/* data-control listeners: we never read other clients' offers, just free
- * them. */
+/* data-control listener tables */
 typedef struct {
   void (*offer)(void *, struct wl_proxy *, const char *);
 } DcOfferListener;
@@ -621,33 +1175,77 @@ typedef struct {
   void (*cancelled)(void *, struct wl_proxy *);
 } DcSourceListener;
 
-static void dc_offer_mime(void *d, struct wl_proxy *offer, const char *mime) {
-  (void)d;
-  (void)offer;
-  (void)mime;
+/* An offer from another client: its MIME types, read only when asked. */
+typedef struct {
+  struct wl_proxy *proxy;
+  GPtrArray *mimes;
+} Offer;
+
+static Offer *sel_offer; /* what is on the clipboard now */
+static guint sel_serial; /* bumps whenever the clipboard changes */
+static guint clip_idle;
+
+static void offer_free(Offer *of) {
+  if (!of)
+    return;
+  wl_proxy_marshal_flags(of->proxy, 1, NULL, wl_proxy_get_version(of->proxy),
+                         WL_MARSHAL_FLAG_DESTROY);
+  g_ptr_array_unref(of->mimes);
+  g_free(of);
+}
+
+static void dc_offer_mime(void *d, struct wl_proxy *o, const char *mime) {
+  (void)o;
+  Offer *of = d;
+  if (of->mimes->len < 128)
+    g_ptr_array_add(of->mimes, g_strdup(mime));
 }
 static const DcOfferListener dc_offer_listener = {dc_offer_mime};
 
 static void dc_data_offer(void *d, struct wl_proxy *dev, struct wl_proxy *o) {
   (void)d;
   (void)dev;
-  wl_proxy_add_listener(o, (void (**)(void))&dc_offer_listener, NULL);
+  Offer *of = g_new0(Offer, 1);
+  of->proxy = o;
+  of->mimes = g_ptr_array_new_with_free_func(g_free);
+  wl_proxy_add_listener(o, (void (**)(void))&dc_offer_listener, of);
 }
-static void dc_drop_offer(void *d, struct wl_proxy *dev, struct wl_proxy *o) {
+
+static gboolean clip_changed_idle(gpointer d) {
+  (void)d;
+  clip_idle = 0;
+  if (popup_visible())
+    clipbar_refresh();
+  return G_SOURCE_REMOVE;
+}
+
+static void dc_selection(void *d, struct wl_proxy *dev, struct wl_proxy *o) {
+  (void)d;
+  (void)dev;
+  offer_free(sel_offer);
+  sel_offer = o ? wl_proxy_get_user_data(o) : NULL;
+  sel_serial++;
+  if (!clip_idle)
+    clip_idle = g_idle_add(clip_changed_idle, NULL);
+}
+
+static void dc_primary(void *d, struct wl_proxy *dev, struct wl_proxy *o) {
   (void)d;
   (void)dev;
   if (o)
-    wl_proxy_marshal_flags(o, 1, NULL, wl_proxy_get_version(o),
-                           WL_MARSHAL_FLAG_DESTROY);
+    offer_free(wl_proxy_get_user_data(o));
 }
+
 static void dc_finished(void *d, struct wl_proxy *dev) {
   (void)d;
+  offer_free(sel_offer);
+  sel_offer = NULL;
   wl_proxy_marshal_flags(dev, 1, NULL, wl_proxy_get_version(dev),
                          WL_MARSHAL_FLAG_DESTROY);
   dc_device = NULL;
 }
-static const DcDeviceListener dc_device_listener = {
-    dc_data_offer, dc_drop_offer, dc_finished, dc_drop_offer};
+static const DcDeviceListener dc_device_listener = {dc_data_offer, dc_selection,
+                                                    dc_finished, dc_primary};
 
 /* A paste in progress: written without blocking the UI. */
 typedef struct {
@@ -681,16 +1279,35 @@ static gboolean send_more(gint fd, GIOCondition cond, gpointer d) {
 static void dc_send(void *d, struct wl_proxy *src, const char *mime,
                     int32_t fd) {
   (void)d;
-  if (src != dc_source || !clip_text) {
+  if (src != dc_source || !clip_live()) {
     close(fd);
     return;
   }
-  const char *data =
-      strcmp(mime, "x-kde-passwordManagerHint") == 0 ? "secret" : clip_text;
+  char *buf;
+  size_t len = 0;
+  if (strcmp(mime, "x-kde-passwordManagerHint") == 0) {
+    buf = g_strdup("secret");
+  } else if (clip.kind == KIND_IMAGE) {
+    gsize n = 0;
+    const void *p = g_bytes_get_data(clip.png, &n);
+    buf = g_malloc(n ? n : 1);
+    memcpy(buf, p, n);
+    len = n;
+  } else if (clip.kind == KIND_FILES) {
+    UriForm f = strcmp(mime, "text/uri-list") == 0 ? URIS_LIST
+                : strcmp(mime, "x-special/gnome-copied-files") == 0
+                    ? URIS_GNOME
+                    : URIS_PATHS;
+    buf = uris_as(clip.text, f);
+  } else {
+    buf = g_strdup(clip.text);
+  }
+  if (clip.kind != KIND_IMAGE || !strcmp(mime, "x-kde-passwordManagerHint"))
+    len = strlen(buf);
   SendJob *j = g_new0(SendJob, 1);
   j->fd = fd;
-  j->len = strlen(data);
-  j->buf = g_memdup2(data, j->len + 1);
+  j->len = len;
+  j->buf = buf;
   g_unix_set_fd_nonblocking(fd, TRUE, NULL);
   if (send_more(fd, G_IO_OUT, j) == G_SOURCE_CONTINUE)
     g_unix_fd_add(fd, G_IO_OUT | G_IO_ERR | G_IO_HUP, send_more, j);
@@ -702,7 +1319,7 @@ static void dc_cancelled(void *d, struct wl_proxy *src) {
                          WL_MARSHAL_FLAG_DESTROY);
   if (src == dc_source) {
     dc_source = NULL;
-    clip_clear(NULL, NULL);
+    clip_drop();
   }
 }
 static const DcSourceListener dc_source_listener = {dc_send, dc_cancelled};
@@ -726,26 +1343,41 @@ static void dc_start(GdkDisplay *dpy) {
   wl_proxy_add_listener(dc_device, (void (**)(void))&dc_device_listener, NULL);
 }
 
-static gboolean dc_copy(const char *text, gboolean secret) {
+static const char *const text_mimes[] = {
+    "text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"};
+static const char *const file_mimes[] = {
+    "text/uri-list", "x-special/gnome-copied-files", "text/plain;charset=utf-8",
+    "text/plain", "UTF8_STRING"};
+static const char *const image_mimes[] = {"image/png"};
+
+static gboolean dc_copy(const Item *it) {
   if (!dc_mgr || !dc_device)
     return FALSE;
-  static const char *const mimes[] = {"text/plain;charset=utf-8", "text/plain",
-                                      "UTF8_STRING", "STRING", "TEXT"};
+  const char *const *mimes = text_mimes;
+  size_t n = G_N_ELEMENTS(text_mimes);
+  if (it->kind == KIND_FILES) {
+    mimes = file_mimes;
+    n = G_N_ELEMENTS(file_mimes);
+  } else if (it->kind == KIND_IMAGE) {
+    mimes = image_mimes;
+    n = G_N_ELEMENTS(image_mimes);
+  }
   struct wl_proxy *src =
       wl_proxy_marshal_flags(dc_mgr, 0, &zwlr_data_control_source_v1_interface,
                              wl_proxy_get_version(dc_mgr), 0, NULL);
   wl_proxy_add_listener(src, (void (**)(void))&dc_source_listener, NULL);
-  for (size_t i = 0; i < G_N_ELEMENTS(mimes); i++)
+  for (size_t i = 0; i < n; i++)
     wl_proxy_marshal_flags(src, 0, NULL, 1, 0, mimes[i]);
-  if (secret)
+  if (it->secret)
     wl_proxy_marshal_flags(src, 0, NULL, 1, 0, "x-kde-passwordManagerHint");
 
   /* The previous source gets "cancelled" later; it is no longer dc_source by
-   * then, so it is only destroyed. Wipe its text now. */
-  char *old = clip_text;
-  clip_text = g_strdup(text);
-  clip_secret = secret;
-  wipe_free(old);
+   * then, so it is only destroyed. Wipe its data now. */
+  clip_drop();
+  clip.kind = it->kind;
+  clip.text = it->kind == KIND_IMAGE ? NULL : g_strdup(it->text);
+  clip.png = it->png ? g_bytes_ref(it->png) : NULL;
+  clip.secret = it->secret;
   dc_source = src;
   wl_proxy_marshal_flags(dc_device, 0, NULL, wl_proxy_get_version(dc_device), 0,
                          src);
@@ -753,7 +1385,8 @@ static gboolean dc_copy(const char *text, gboolean secret) {
   return TRUE;
 }
 
-/* Fallback for sessions without data-control (needs a recent input event). */
+/* Fallback for sessions without data-control (text only; needs a recent
+ * input event). */
 static gboolean gtk_copy(const char *text, gboolean secret) {
   GtkTargetList *tl = gtk_target_list_new(NULL, 0);
   gtk_target_list_add_text_targets(tl, 0);
@@ -763,16 +1396,14 @@ static gboolean gtk_copy(const char *text, gboolean secret) {
   int n = 0;
   GtkTargetEntry *t = gtk_target_table_new_from_list(tl, &n);
 
-  char *old = clip_text;
-  clip_text = NULL;
+  clip_drop();
   char *copy = g_strdup(text);
   gboolean ok =
       gtk_clipboard_set_with_data(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), t,
                                   (guint)n, clip_get, clip_clear, NULL);
-  wipe_free(old);
   if (ok) {
-    clip_text = copy;
-    clip_secret = secret;
+    clip.text = copy;
+    clip.secret = secret;
   } else {
     wipe_free(copy);
   }
@@ -784,7 +1415,7 @@ static gboolean gtk_copy(const char *text, gboolean secret) {
 static gboolean clip_expire(gpointer d) {
   (void)d;
   clip_timer = 0;
-  if (!clip_text || !clip_secret)
+  if (!clip_live() || !clip.secret)
     return G_SOURCE_REMOVE;
   if (dc_source && dc_device) {
     /* Empty selection: our source is cancelled. Klipper then puts its newest
@@ -796,9 +1427,7 @@ static gboolean clip_expire(gpointer d) {
     gtk_clipboard_clear(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD));
   }
   /* Even if the compositor ignores the request, stop serving the secret. */
-  wipe_free(clip_text);
-  clip_text = NULL;
-  clip_secret = FALSE;
+  clip_drop();
   return G_SOURCE_REMOVE;
 }
 
@@ -806,14 +1435,262 @@ static gboolean copy_item(guint idx) {
   if (idx >= items->len)
     return FALSE;
   Item *it = items->pdata[idx];
-  gboolean ok = dc_copy(it->text, it->secret) || gtk_copy(it->text, it->secret);
+  gboolean ok =
+      dc_copy(it) || (it->kind == KIND_TEXT && gtk_copy(it->text, it->secret));
   if (clip_timer) {
     g_source_remove(clip_timer);
     clip_timer = 0;
   }
   if (ok && it->secret)
-    clip_timer = g_timeout_add_seconds(SECRET_SECS, clip_expire, NULL);
+    clip_timer =
+        g_timeout_add_seconds((guint)cfg.secret_secs, clip_expire, NULL);
   return ok;
+}
+
+/* ---- Clipboard: reading what is on it (only when asked) ---- */
+typedef void (*ReadDone)(guint8 *data, gsize len, gpointer user);
+
+typedef struct {
+  int fd;
+  guint watch, timer;
+  GByteArray *buf;
+  gsize max;
+  ReadDone done;
+  gpointer user;
+} ReadJob;
+
+static void read_end(ReadJob *j, gboolean ok) {
+  if (j->watch)
+    g_source_remove(j->watch);
+  if (j->timer)
+    g_source_remove(j->timer);
+  close(j->fd);
+  j->done(ok ? j->buf->data : NULL, ok ? j->buf->len : 0, j->user);
+  if (j->buf->len)
+    explicit_bzero(j->buf->data, j->buf->len);
+  g_byte_array_unref(j->buf);
+  g_free(j);
+}
+
+static gboolean read_more(gint fd, GIOCondition c, gpointer d) {
+  (void)c;
+  ReadJob *j = d;
+  guint8 tmp[16384];
+  gboolean ok = FALSE;
+  for (;;) {
+    ssize_t n = read(fd, tmp, sizeof tmp);
+    if (n > 0) {
+      if (j->buf->len + (gsize)n > j->max)
+        break; /* too big */
+      g_byte_array_append(j->buf, tmp, (guint)n);
+      continue;
+    }
+    if (n < 0 && errno == EINTR)
+      continue;
+    if (n < 0 && errno == EAGAIN) {
+      explicit_bzero(tmp, sizeof tmp);
+      return G_SOURCE_CONTINUE;
+    }
+    ok = n == 0;
+    break;
+  }
+  explicit_bzero(tmp, sizeof tmp);
+  j->watch = 0; /* removed by returning G_SOURCE_REMOVE */
+  read_end(j, ok);
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean read_timeout(gpointer d) {
+  ReadJob *j = d;
+  j->timer = 0;
+  read_end(j, FALSE);
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean clip_receive(const char *mime, gsize max, ReadDone done,
+                             gpointer user) {
+  int p[2];
+  if (!sel_offer || pipe2(p, O_CLOEXEC) != 0)
+    return FALSE;
+  wl_proxy_marshal_flags(sel_offer->proxy, 0, NULL,
+                         wl_proxy_get_version(sel_offer->proxy), 0, mime, p[1]);
+  wl_flush();
+  close(p[1]);
+  g_unix_set_fd_nonblocking(p[0], TRUE, NULL);
+  ReadJob *j = g_new0(ReadJob, 1);
+  j->fd = p[0];
+  j->buf = g_byte_array_new();
+  j->max = max;
+  j->done = done;
+  j->user = user;
+  j->watch = g_unix_fd_add(p[0], G_IO_IN | G_IO_HUP | G_IO_ERR, read_more, j);
+  j->timer = g_timeout_add(READ_TIMEOUT_MS, read_timeout, j);
+  return TRUE;
+}
+
+static gboolean offer_has(const Offer *of, const char *mime) {
+  for (guint i = 0; i < of->mimes->len; i++)
+    if (g_str_equal(of->mimes->pdata[i], mime))
+      return TRUE;
+  return FALSE;
+}
+
+/* One look at the clipboard: text, an image or a list of files. */
+typedef struct Fetch Fetch;
+typedef void (*FetchDone)(Fetch *f);
+struct Fetch {
+  guint serial;
+  gboolean secret; /* marked as a password by its source */
+  gboolean hidden; /* secret and not read */
+  gboolean found;
+  Kind kind;
+  char *text; /* text, or URIs one per line */
+  GBytes *png;
+  int w, h;
+  int stage;
+  char *uri_mime, *image_mime, *text_mime;
+  FetchDone done;
+};
+
+static void fetch_free(Fetch *f) {
+  if (!f)
+    return;
+  wipe_free(f->text);
+  if (f->png)
+    g_bytes_unref(f->png);
+  g_free(f->uri_mime);
+  g_free(f->image_mime);
+  g_free(f->text_mime);
+  g_free(f);
+}
+
+static gsize max_item_bytes(void) {
+  return (gsize)cfg.max_item_mib * 1024 * 1024;
+}
+
+static gboolean parse_uri_list(const guint8 *d, gsize n, char **out) {
+  char *s = g_strndup((const char *)d, n);
+  char **lines = g_strsplit(s, "\n", -1);
+  GString *res = g_string_new(NULL);
+  gboolean ok = TRUE;
+  guint count = 0;
+  for (char **l = lines; *l && ok; l++) {
+    g_strchomp(*l); /* drops the \r of \r\n */
+    if (!**l || **l == '#')
+      continue;
+    if (!valid_file_uri(*l) || ++count > 10000)
+      ok = FALSE;
+    else
+      g_string_append_printf(res, "%s%s", res->len ? "\n" : "", *l);
+  }
+  g_strfreev(lines);
+  g_free(s);
+  if (ok && count) {
+    *out = g_string_free(res, FALSE);
+    return TRUE;
+  }
+  g_string_free(res, TRUE);
+  return FALSE;
+}
+
+static gboolean image_from(const guint8 *d, gsize n, Fetch *f) {
+  GdkPixbufLoader *l = gdk_pixbuf_loader_new();
+  gboolean wrote = gdk_pixbuf_loader_write(l, d, n, NULL);
+  gboolean closed = gdk_pixbuf_loader_close(l, NULL);
+  GdkPixbuf *pb = wrote && closed ? gdk_pixbuf_loader_get_pixbuf(l) : NULL;
+  if (pb) {
+    f->png = g_bytes_new(d, n);
+    if (!png_size(f->png, &f->w, &f->h)) { /* not a PNG: convert */
+      g_bytes_unref(f->png);
+      f->png = NULL;
+      gchar *buf = NULL;
+      gsize len = 0;
+      if (gdk_pixbuf_save_to_buffer(pb, &buf, &len, "png", NULL, NULL)) {
+        f->png = g_bytes_new_take(buf, len);
+        if (!png_size(f->png, &f->w, &f->h))
+          g_clear_pointer(&f->png, g_bytes_unref);
+      }
+    }
+  }
+  g_object_unref(l);
+  return f->png != NULL;
+}
+
+static void fetch_step(Fetch *f);
+
+static void fetch_got(guint8 *d, gsize n, gpointer user) {
+  Fetch *f = user;
+  int stage = f->stage - 1;
+  if (f->serial != sel_serial) { /* the clipboard changed meanwhile */
+    f->done(f);
+    return;
+  }
+  if (d && n) {
+    if (stage == 0 && parse_uri_list(d, n, &f->text)) {
+      f->kind = KIND_FILES;
+    } else if (stage == 1 && image_from(d, n, f)) {
+      f->kind = KIND_IMAGE;
+    } else if (stage == 2) {
+      gsize k = 0; /* a NUL would end the register early on the next read */
+      while (k < n && d[k])
+        k++;
+      if (k)
+        f->text = g_utf8_make_valid((const char *)d, (gssize)k);
+      f->kind = KIND_TEXT;
+    }
+    if (f->text || f->png) {
+      f->found = TRUE;
+      f->done(f);
+      return;
+    }
+  }
+  fetch_step(f);
+}
+
+/* Files first (a copied file is also offered as text), then an image, then
+ * text. */
+static void fetch_step(Fetch *f) {
+  while (f->stage < 3) {
+    int s = f->stage++;
+    const char *mime = s == 0   ? f->uri_mime
+                       : s == 1 ? f->image_mime
+                                : f->text_mime;
+    if (mime && clip_receive(mime, max_item_bytes(), fetch_got, f))
+      return;
+  }
+  f->done(f);
+}
+
+static void fetch_start(gboolean read_secret, FetchDone done) {
+  Fetch *f = g_new0(Fetch, 1);
+  f->serial = sel_serial;
+  f->done = done;
+  if (!sel_offer) {
+    done(f);
+    return;
+  }
+  f->secret = offer_has(sel_offer, "x-kde-passwordManagerHint");
+  if (offer_has(sel_offer, "text/uri-list"))
+    f->uri_mime = g_strdup("text/uri-list");
+  for (guint i = 0; i < sel_offer->mimes->len; i++) {
+    const char *m = sel_offer->mimes->pdata[i];
+    if (!f->image_mime && g_str_has_prefix(m, "image/"))
+      f->image_mime = g_strdup(m);
+    if (g_str_equal(m, "image/png")) {
+      g_free(f->image_mime);
+      f->image_mime = g_strdup(m);
+    }
+  }
+  for (size_t i = 0; i < G_N_ELEMENTS(text_mimes) && !f->text_mime; i++)
+    if (offer_has(sel_offer, text_mimes[i]))
+      f->text_mime = g_strdup(text_mimes[i]);
+  if (f->secret && !read_secret) {
+    f->hidden = TRUE;
+    f->found = f->text_mime || f->image_mime;
+    done(f);
+    return;
+  }
+  fetch_step(f);
 }
 
 /* ---- Blur ---- */
@@ -844,6 +1721,14 @@ static void blur_apply(void) {
   struct wl_surface *surf = gdk_wayland_window_get_wl_surface(gw);
   if (!surf)
     return;
+  if (!cfg.blur) { /* turned off in the settings */
+    if (blur_obj && blur_surface == surf) {
+      wl_proxy_marshal_flags(blur_mgr, 1, NULL, 1, 0, surf); /* unset */
+      gtk_widget_queue_draw(win);
+    }
+    blur_release();
+    return;
+  }
 
   /* One blur object per surface; a retry only refreshes its region. */
   if (blur_obj && blur_surface != surf)
@@ -856,17 +1741,18 @@ static void blur_apply(void) {
 
   int w = gdk_window_get_width(gw);
   int h = gdk_window_get_height(gw);
+  int rad = MIN(cfg.radius, MIN(w, h) / 2);
   if (blur_region)
     wl_region_destroy(blur_region);
   /* Rounded-rect region, one row at a time in the corners. */
   blur_region = wl_compositor_create_region(wl_comp);
-  for (int y = 0; y < RADIUS; y++) {
-    double dy = RADIUS - y - 0.5;
-    int inset = (int)ceil(RADIUS - sqrt(RADIUS * RADIUS - dy * dy));
+  for (int y = 0; y < rad; y++) {
+    double dy = rad - y - 0.5;
+    int inset = (int)ceil(rad - sqrt(rad * rad - dy * dy));
     wl_region_add(blur_region, inset, y, w - 2 * inset, 1);
     wl_region_add(blur_region, inset, h - 1 - y, w - 2 * inset, 1);
   }
-  wl_region_add(blur_region, 0, RADIUS, w, h - 2 * RADIUS);
+  wl_region_add(blur_region, 0, rad, w, h - 2 * rad);
 
   wl_proxy_marshal_flags(blur_obj, 1, NULL, 1, 0, blur_region);
   wl_proxy_marshal_flags(blur_obj, 0, NULL, 1, 0);
@@ -905,15 +1791,188 @@ static gboolean on_draw(GtkWidget *w, cairo_t *cr, gpointer d) {
 static gboolean blur_retry_cb(gpointer d) {
   (void)d;
   blur_retry = 0;
-  if (gtk_widget_get_mapped(win))
+  if (popup_visible())
     blur_apply();
   return G_SOURCE_REMOVE;
 }
 
+static void blur_soon(void) {
+  if (blur_retry)
+    g_source_remove(blur_retry);
+  blur_retry = g_timeout_add(150, blur_retry_cb, NULL);
+}
+
+/* ---- Look: Dracula palette, Velloware identity ---- */
+/* @A@ accent as r,g,b  @AH@ accent as #hex  @BG@ background alpha
+ * @R@ corner radius */
+static const char css_template[] =
+    "window.velloreg { background-color: transparent; }\n"
+    ".vr-frame { background-color: rgba(40,42,54,@BG@); color: #f8f8f2;"
+    "  border-radius: @R@px; border: 1px solid rgba(@A@,0.30);"
+    "  padding: 8px; }\n"
+    ".vr-frame list, .vr-frame list row, .vr-frame scrolledwindow,"
+    ".vr-frame viewport, .vr-frame stack, .vr-frame textview,"
+    ".vr-frame textview text { background-color: transparent; }\n"
+    ".vr-frame list, .vr-frame scrolledwindow, .vr-frame viewport"
+    "  { border: none; box-shadow: none; }\n"
+    ".vr-frame entry, .vr-frame .editbox, .vr-settings entry {"
+    "  background-color: rgba(25,26,33,0.55);"
+    "  color: #f8f8f2; border: 1px solid rgba(98,114,164,0.55);"
+    "  border-radius: 6px; box-shadow: none; caret-color: #ff79c6; }\n"
+    ".vr-frame entry:focus, .vr-settings entry:focus"
+    "  { border-color: @AH@; }\n"
+    ".vr-frame .editbox { padding: 6px; }\n"
+    ".vr-frame list row { border-radius: 8px; padding: 6px 8px;"
+    "  margin: 1px 0; color: #f8f8f2; }\n"
+    ".vr-frame list row:hover { background-color: rgba(@A@,0.14); }\n"
+    ".vr-frame list row:selected, .vr-frame list row:selected:focus"
+    "  { background-color: rgba(@A@,0.30); }\n"
+    ".vr-frame .reg { font-family: monospace; font-weight: bold;"
+    "  color: @AH@; background-color: rgba(@A@,0.13);"
+    "  border-radius: 5px; padding: 2px 6px; min-width: 22px; }\n"
+    ".vr-frame .reg.secret { color: #ff79c6;"
+    "  background-color: rgba(255,121,198,0.13); }\n"
+    ".vr-frame .title { font-weight: bold; }\n"
+    ".vr-frame .preview { color: #8b97c6; font-family: monospace;"
+    "  font-size: smaller; }\n"
+    ".vr-frame .actions button { min-width: 24px; min-height: 24px;"
+    "  padding: 2px; border-radius: 5px; }\n"
+    ".vr-frame .actions button.armed { background-image: none;"
+    "  background-color: rgba(255,85,85,0.45); }\n"
+    ".vr-frame .placeholder { color: #8b97c6; font-family: monospace;"
+    "  padding: 40px 12px; }\n"
+    ".vr-frame .heading { font-family: monospace; font-weight: bold;"
+    "  color: @AH@; margin: 4px 2px 8px 2px; }\n"
+    ".vr-frame .footer { font-family: monospace; font-size: smaller;"
+    "  color: #6272a4; padding-top: 6px; margin-top: 6px;"
+    "  border-top: 1px solid rgba(98,114,164,0.28); }\n"
+    ".vr-frame .footer .warn { color: #ffb86c; }\n"
+    ".vr-frame .vr-error { color: #ff5555; }\n"
+    ".vr-frame button.text-button { background-image: none; box-shadow: none;"
+    "  background-color: #343746; color: #f8f8f2;"
+    "  border: 1px solid rgba(98,114,164,0.55); }\n"
+    ".vr-frame button.text-button:hover { background-color: rgba(@A@,0.25); }\n"
+    ".vr-frame button.suggested-action, .vr-settings button.suggested-action"
+    "  { background-image: none; background-color: @AH@; color: #282a36;"
+    "  border-color: @AH@; }\n"
+    ".vr-frame check:checked { background-image: none;"
+    "  background-color: #ff79c6; border-color: #ff79c6; }\n"
+    ".vr-frame .clipbar { background-image: none; box-shadow: none;"
+    "  background-color: rgba(@A@,0.07); border: 1px dashed rgba(@A@,0.45);"
+    "  border-radius: 8px; padding: 5px 8px; margin: 2px 0 2px 0; }\n"
+    ".vr-frame .clipbar:hover { background-color: rgba(@A@,0.18); }\n"
+    ".vr-frame .clipbar:disabled { border-style: solid;"
+    "  border-color: rgba(98,114,164,0.30); background-color: transparent; }\n"
+    ".vr-frame .cliptag { font-family: monospace; font-size: smaller;"
+    "  color: #ff79c6; font-weight: bold; }\n"
+    ".vr-frame .pin { font-family: monospace; font-weight: bold;"
+    "  color: @AH@; }\n"
+    ".vr-frame .clipbar:disabled .pin { color: #6272a4; }\n"
+    ".vr-frame button, .vr-frame image { color: #f8f8f2; }\n"
+    ".vr-frame .clipbar image, .vr-frame .kind { color: @AH@; }\n"
+    ".vr-frame .clipbar:disabled image { color: #6272a4; }\n"
+    ".vr-frame .media { font-family: monospace; font-size: smaller;"
+    "  color: #8b97c6; }\n";
+
+/* Same tokens, for the settings window. */
+static const char css_settings[] =
+    "window.vr-settings, window.vr-settings .vr-page"
+    "  { background-color: #282a36; color: #f8f8f2; }\n"
+    ".vr-settings headerbar { background-image: none; box-shadow: none;"
+    "  background-color: #21222c; color: #f8f8f2;"
+    "  border-bottom: 1px solid rgba(@A@,0.35); }\n"
+    ".vr-settings stackswitcher button { background-image: none;"
+    "  box-shadow: none; font-family: monospace; color: #8b97c6;"
+    "  background-color: transparent; border-color: rgba(98,114,164,0.4); }\n"
+    ".vr-settings stackswitcher button:checked { color: #f8f8f2;"
+    "  background-color: rgba(@A@,0.35); border-color: @AH@; }\n"
+    ".vr-settings .vr-row { padding: 9px 2px;"
+    "  border-bottom: 1px solid rgba(98,114,164,0.18); }\n"
+    ".vr-settings .title { font-weight: bold; }\n"
+    ".vr-settings .hint { color: #8b97c6; font-size: smaller; }\n"
+    ".vr-settings .heading { font-family: monospace; font-weight: bold;"
+    "  color: @AH@; margin-top: 14px; }\n"
+    ".vr-settings .mono { font-family: monospace; }\n"
+    ".vr-settings .key { font-family: monospace; font-weight: bold;"
+    "  min-width: 150px; }\n"
+    ".vr-settings .recording { background-image: none;"
+    "  background-color: rgba(255,121,198,0.35); }\n"
+    ".vr-settings button, .vr-settings spinbutton { background-image: none;"
+    "  box-shadow: none; background-color: #343746; color: #f8f8f2;"
+    "  border: 1px solid rgba(98,114,164,0.55); border-radius: 6px; }\n"
+    ".vr-settings button:hover { background-color: rgba(@A@,0.25); }\n"
+    ".vr-settings headerbar button { border-color: transparent;"
+    "  background-color: transparent; }\n"
+    ".vr-settings spinbutton entry { background-color: transparent;"
+    "  border: none; color: #f8f8f2; }\n"
+    ".vr-settings spinbutton button { border-radius: 0; border-style: none;"
+    "  border-left: 1px solid rgba(98,114,164,0.35);"
+    "  background-color: transparent; }\n"
+    ".vr-settings switch { background-image: none; background-color: #44475a;"
+    "  border-color: rgba(98,114,164,0.55); }\n"
+    ".vr-settings switch slider { background-image: none;"
+    "  background-color: #f8f8f2; border-color: transparent; }\n"
+    ".vr-settings scale trough { background-color: #44475a; }\n"
+    ".vr-settings scale highlight { background-image: none;"
+    "  background-color: @AH@; }\n"
+    ".vr-settings switch:checked { background-image: none;"
+    "  background-color: @AH@; }\n"
+    ".vr-settings .vr-error { color: #ff5555; }\n"
+    ".vr-settings .vr-ok { color: #50fa7b; }\n"
+    ".vr-settings .wordmark { font-family: monospace; font-size: 26px; }\n";
+
+static GtkCssProvider *css_prov;
+
+static void load_css(void) {
+  GdkRGBA a;
+  if (!gdk_rgba_parse(&a, cfg.accent))
+    gdk_rgba_parse(&a, "#bd93f9");
+  char rgb[32], hex[8], bg[16], rad[8];
+  g_snprintf(rgb, sizeof rgb, "%d,%d,%d", (int)lround(a.red * 255),
+             (int)lround(a.green * 255), (int)lround(a.blue * 255));
+  g_snprintf(hex, sizeof hex, "#%02x%02x%02x", (int)lround(a.red * 255),
+             (int)lround(a.green * 255), (int)lround(a.blue * 255));
+  g_ascii_formatd(bg, sizeof bg, "%.2f", cfg.opacity / 100.0);
+  g_snprintf(rad, sizeof rad, "%d", cfg.radius);
+
+  GString *s = g_string_new(css_template);
+  g_string_append(s, css_settings);
+  g_string_replace(s, "@AH@", hex, 0);
+  g_string_replace(s, "@A@", rgb, 0);
+  g_string_replace(s, "@BG@", bg, 0);
+  g_string_replace(s, "@R@", rad, 0);
+
+  if (!css_prov) {
+    css_prov = gtk_css_provider_new();
+    gtk_style_context_add_provider_for_screen(
+        gdk_screen_get_default(), GTK_STYLE_PROVIDER(css_prov),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  }
+  GError *err = NULL;
+  if (!gtk_css_provider_load_from_data(css_prov, s->str, -1, &err)) {
+    g_warning("velloreg: CSS error: %s", err->message);
+    g_error_free(err);
+  }
+  g_string_free(s, TRUE);
+}
+
+static void update_brand(void) {
+  if (!brand_lbl)
+    return;
+  char *m = g_markup_printf_escaped(
+      "<span foreground='%s' weight='bold'>vello</span>"
+      "<span foreground='#f8f8f2' weight='bold'>reg</span>"
+      "<span foreground='#ff79c6'>_</span>",
+      valid_accent(cfg.accent) ? cfg.accent : "#bd93f9");
+  gtk_label_set_markup(GTK_LABEL(brand_lbl), m);
+  g_free(m);
+}
+
 /* ---- Popup placement and toggling ---- */
-static void place_popup(int x, int y, gboolean have_pos) {
+static void place_popup(Place p, int x, int y, gboolean have_pos) {
   if (!gtk_layer_is_supported())
     return;
+  GtkWindow *w = GTK_WINDOW(win);
   GdkDisplay *dpy = gdk_display_get_default();
   GdkMonitor *mon = have_pos ? gdk_display_get_monitor_at_point(dpy, x, y)
                              : gdk_display_get_primary_monitor(dpy);
@@ -923,51 +1982,87 @@ static void place_popup(int x, int y, gboolean have_pos) {
     return;
   GdkRectangle g;
   gdk_monitor_get_geometry(mon, &g);
-  gtk_layer_set_monitor(GTK_WINDOW(win), mon);
+  gtk_layer_set_monitor(w, mon);
+  static const GtkLayerShellEdge edges[] = {
+      GTK_LAYER_SHELL_EDGE_LEFT, GTK_LAYER_SHELL_EDGE_RIGHT,
+      GTK_LAYER_SHELL_EDGE_TOP, GTK_LAYER_SHELL_EDGE_BOTTOM};
+  for (size_t i = 0; i < G_N_ELEMENTS(edges); i++) {
+    gtk_layer_set_anchor(w, edges[i], FALSE);
+    gtk_layer_set_margin(w, edges[i], 0);
+  }
+  int W = cfg.width, H = cfg.height;
 
+  if (p == PLACE_CENTER) { /* no anchor: centered on the monitor */
+    gtk_layer_set_exclusive_zone(w, 0);
+    return;
+  }
+  if (p == PLACE_POINTER && have_pos) {
+    /* Top-left corner at the pointer, flipped when it would not fit. Panels
+     * are ignored here so the popup lands exactly at the pointer. */
+    gtk_layer_set_exclusive_zone(w, -1);
+    int left = x - g.x, top = y - g.y;
+    if (left + W > g.width - 4)
+      left -= W;
+    if (top + H > g.height - 4)
+      top -= H;
+    left = CLAMP(left, 4, MAX(4, g.width - W - 4));
+    top = CLAMP(top, 4, MAX(4, g.height - H - 4));
+    gtk_layer_set_anchor(w, GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
+    gtk_layer_set_anchor(w, GTK_LAYER_SHELL_EDGE_TOP, TRUE);
+    gtk_layer_set_margin(w, GTK_LAYER_SHELL_EDGE_LEFT, left);
+    gtk_layer_set_margin(w, GTK_LAYER_SHELL_EDGE_TOP, top);
+    return;
+  }
+
+  /* Next to the tray: against the panel's edge, below or above it. */
+  gtk_layer_set_exclusive_zone(w, 0);
   gboolean top = !have_pos || (y - g.y) < g.height / 2;
-  gtk_layer_set_anchor(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_TOP, top);
-  gtk_layer_set_anchor(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_BOTTOM, !top);
-  gtk_layer_set_margin(
-      GTK_WINDOW(win),
-      top ? GTK_LAYER_SHELL_EDGE_TOP : GTK_LAYER_SHELL_EDGE_BOTTOM, popup_gap);
-
+  GtkLayerShellEdge vedge =
+      top ? GTK_LAYER_SHELL_EDGE_TOP : GTK_LAYER_SHELL_EDGE_BOTTOM;
+  gtk_layer_set_anchor(w, vedge, TRUE);
+  gtk_layer_set_margin(w, vedge, cfg.gap);
   if (have_pos) {
-    int left = x - g.x - WIN_W / 2;
-    if (left > g.width - WIN_W - 8)
-      left = g.width - WIN_W - 8;
+    int left = x - g.x - W / 2;
+    if (left > g.width - W - 8)
+      left = g.width - W - 8;
     if (left < 8)
       left = 8;
-    gtk_layer_set_anchor(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
-    gtk_layer_set_anchor(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_RIGHT, FALSE);
-    gtk_layer_set_margin(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_LEFT, left);
+    gtk_layer_set_anchor(w, GTK_LAYER_SHELL_EDGE_LEFT, TRUE);
+    gtk_layer_set_margin(w, GTK_LAYER_SHELL_EDGE_LEFT, left);
   } else {
-    gtk_layer_set_anchor(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_LEFT, FALSE);
-    gtk_layer_set_anchor(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
-    gtk_layer_set_margin(GTK_WINDOW(win), GTK_LAYER_SHELL_EDGE_RIGHT, 8);
+    gtk_layer_set_anchor(w, GTK_LAYER_SHELL_EDGE_RIGHT, TRUE);
+    gtk_layer_set_margin(w, GTK_LAYER_SHELL_EDGE_RIGHT, 8);
   }
 }
+
+static Fetch *cur; /* what the clipboard bar shows (never secret contents) */
 
 static void clear_editor_fields(void) {
   gtk_entry_set_text(GTK_ENTRY(ed_pass), "");
   gtk_entry_set_text(GTK_ENTRY(ed_name), "");
   gtk_text_buffer_set_text(gtk_text_view_get_buffer(GTK_TEXT_VIEW(ed_text)), "",
                            -1);
+  gtk_image_clear(GTK_IMAGE(ed_media_img));
+  gtk_label_set_text(GTK_LABEL(ed_media_lbl), "");
   g_clear_pointer(&edit_orig_label, g_free);
+  g_clear_pointer(&edit_media_text, wipe_free);
+  g_clear_pointer(&edit_media_png, g_bytes_unref);
 }
 
-static void show_popup(int x, int y, gboolean have_pos) {
-  if (have_pos) {
-    last_x = x;
-    last_y = y;
-  } else if (last_x >= 0) {
-    x = last_x;
-    y = last_y;
-    have_pos = TRUE;
+static void show_popup(Place p, int x, int y, gboolean have_pos) {
+  if (p == PLACE_TRAY) {
+    if (have_pos) {
+      last_x = x;
+      last_y = y;
+    } else if (last_x >= 0) {
+      x = last_x;
+      y = last_y;
+      have_pos = TRUE;
+    }
   }
   if (reload_pending || disk_changed())
     store_reload();
-  place_popup(x, y, have_pos);
+  place_popup(p, x, y, have_pos);
   gtk_entry_set_text(GTK_ENTRY(search), "");
   gtk_stack_set_visible_child_name(GTK_STACK(stack), "list");
   gtk_list_box_unselect_all(GTK_LIST_BOX(listbox));
@@ -975,28 +2070,28 @@ static void show_popup(int x, int y, gboolean have_pos) {
   gtk_widget_show(win);
   gtk_window_present(GTK_WINDOW(win));
   gtk_widget_grab_focus(search);
-  if (blur_retry)
-    g_source_remove(blur_retry);
-  blur_retry = g_timeout_add(150, blur_retry_cb, NULL);
+  clipbar_refresh();
+  blur_soon();
 }
 
 static void hide_popup(void) {
-  if (!gtk_widget_get_visible(win))
+  if (!popup_visible())
     return;
   clear_editor_fields(); /* never keep a typed secret around */
+  g_clear_pointer(&cur, fetch_free);
   gtk_widget_hide(win);
   last_hide = g_get_monotonic_time();
 }
 
-static void toggle_popup(int x, int y, gboolean have_pos) {
-  if (gtk_widget_get_visible(win)) {
+static void toggle_popup(Place p, int x, int y, gboolean have_pos) {
+  if (popup_visible()) {
     hide_popup();
     return;
   }
   /* Clicking the tray icon steals focus (closing us) before Activate lands. */
   if (g_get_monotonic_time() - last_hide < 350 * 1000)
     return;
-  show_popup(x, y, have_pos);
+  show_popup(p, x, y, have_pos);
 }
 
 static gboolean on_focus_out(GtkWidget *w, GdkEvent *e, gpointer d) {
@@ -1005,6 +2100,154 @@ static gboolean on_focus_out(GtkWidget *w, GdkEvent *e, gpointer d) {
   (void)d;
   hide_popup();
   return FALSE;
+}
+
+/* ---- Opening at the mouse pointer ----
+ * Wayland hides the global pointer position from clients, so a one-line KWin
+ * script reads it and calls us back on D-Bus (Pointer.At). */
+static const char pointer_js[] =
+    "callDBus('" APP_ID "', '" APP_PATH "/pointer', '" APP_ID ".Pointer', "
+    "'At', workspace.cursorPos.x + ',' + workspace.cursorPos.y);\n";
+static char *pointer_js_path;
+static gboolean ptr_waiting;
+static guint ptr_timer;
+
+static void ptr_unload(GAsyncReadyCallback then) {
+  g_dbus_connection_call(bus, "org.kde.KWin", "/Scripting",
+                         "org.kde.kwin.Scripting", "unloadScript",
+                         g_variant_new("(s)", POINTER_PLUGIN), NULL,
+                         G_DBUS_CALL_FLAGS_NONE, 1000, NULL, then, NULL);
+}
+
+static void ptr_finish(gboolean have, int x, int y) {
+  if (!ptr_waiting)
+    return;
+  ptr_waiting = FALSE;
+  if (ptr_timer) {
+    g_source_remove(ptr_timer);
+    ptr_timer = 0;
+  }
+  ptr_unload(NULL);
+  show_popup(have ? PLACE_POINTER : PLACE_CENTER, x, y, have);
+}
+
+static gboolean ptr_timeout(gpointer d) {
+  (void)d;
+  ptr_timer = 0;
+  g_message("velloreg: KWin did not report the pointer; centering the popup");
+  ptr_finish(FALSE, 0, 0);
+  return G_SOURCE_REMOVE;
+}
+
+static void ptr_failed(GError *e) {
+  g_message("velloreg: pointer script: %s", e->message);
+  g_error_free(e);
+  ptr_finish(FALSE, 0, 0);
+}
+
+static void ptr_ran(GObject *src, GAsyncResult *res, gpointer d) {
+  (void)d;
+  GError *e = NULL;
+  GVariant *r = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &e);
+  if (!r)
+    ptr_failed(e);
+  else
+    g_variant_unref(r);
+}
+
+static void ptr_loaded(GObject *src, GAsyncResult *res, gpointer d) {
+  (void)d;
+  GError *e = NULL;
+  GVariant *r = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &e);
+  if (!r) {
+    ptr_failed(e);
+    return;
+  }
+  gint32 id = -1;
+  g_variant_get(r, "(i)", &id);
+  g_variant_unref(r);
+  if (id < 0 || !ptr_waiting) {
+    ptr_finish(FALSE, 0, 0);
+    return;
+  }
+  char *path = g_strdup_printf("/Scripting/Script%d", id);
+  g_dbus_connection_call(bus, "org.kde.KWin", path, "org.kde.kwin.Script",
+                         "run", NULL, NULL, G_DBUS_CALL_FLAGS_NONE, 1000, NULL,
+                         ptr_ran, NULL);
+  g_free(path);
+}
+
+static void ptr_unloaded(GObject *src, GAsyncResult *res, gpointer d) {
+  (void)d;
+  GVariant *r =
+      g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, NULL);
+  if (r)
+    g_variant_unref(r);
+  g_dbus_connection_call(bus, "org.kde.KWin", "/Scripting",
+                         "org.kde.kwin.Scripting", "loadScript",
+                         g_variant_new("(ss)", pointer_js_path, POINTER_PLUGIN),
+                         G_VARIANT_TYPE("(i)"), G_DBUS_CALL_FLAGS_NONE, 1000,
+                         NULL, ptr_loaded, NULL);
+}
+
+static void toggle_at_pointer(void) {
+  if (popup_visible()) {
+    hide_popup();
+    return;
+  }
+  if (ptr_waiting)
+    return;
+  if (!bus || !pointer_js_path) {
+    show_popup(PLACE_CENTER, 0, 0, FALSE);
+    return;
+  }
+  ptr_waiting = TRUE;
+  ptr_timer = g_timeout_add(POINTER_TIMEOUT_MS, ptr_timeout, NULL);
+  ptr_unload(ptr_unloaded); /* a stale copy would block loading */
+}
+
+static const char pointer_xml[] =
+    "<node><interface name='" APP_ID ".Pointer'>"
+    "<method name='At'><arg name='xy' type='s' direction='in'/></method>"
+    "</interface></node>";
+
+static void pointer_method(GDBusConnection *c, const gchar *sender,
+                           const gchar *path, const gchar *iface,
+                           const gchar *method, GVariant *params,
+                           GDBusMethodInvocation *inv, gpointer d) {
+  (void)c;
+  (void)sender;
+  (void)path;
+  (void)iface;
+  (void)method;
+  (void)d;
+  const char *xy = NULL;
+  g_variant_get(params, "(&s)", &xy);
+  char *end = NULL;
+  gint64 x = g_ascii_strtoll(xy, &end, 10);
+  gint64 y = end && *end == ',' ? g_ascii_strtoll(end + 1, NULL, 10) : 0;
+  g_dbus_method_invocation_return_value(inv, NULL);
+  /* Only an answer we asked for moves the popup. */
+  if (ptr_waiting && end && *end == ',' && ABS(x) < 1000000 && ABS(y) < 1000000)
+    ptr_finish(TRUE, (int)x, (int)y);
+}
+
+static const GDBusInterfaceVTable pointer_vtable = {
+    pointer_method, NULL, NULL, {0}};
+
+static void pointer_start(void) {
+  GDBusNodeInfo *info = g_dbus_node_info_new_for_xml(pointer_xml, NULL);
+  g_dbus_connection_register_object(bus, APP_PATH "/pointer",
+                                    info->interfaces[0], &pointer_vtable, NULL,
+                                    NULL, NULL);
+  g_dbus_node_info_unref(info);
+  char *p =
+      g_build_filename(g_get_user_runtime_dir(), APP_NAME "-pointer.js", NULL);
+  if (g_file_set_contents_full(p, pointer_js, -1,
+                               G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL))
+    pointer_js_path = p;
+  else
+    g_free(p);
 }
 
 /* ---- List ---- */
@@ -1016,6 +2259,100 @@ static const char *first_line(const char *s, char **owned) {
   }
   *owned = g_strndup(s, (gsize)(nl - s));
   return *owned;
+}
+
+/* PNG -> thumbnail at the window's scale, as a widget. */
+static GdkPixbuf *png_thumb(GBytes *png, int maxw, int maxh) {
+  if (!png)
+    return NULL;
+  GdkPixbufLoader *l = gdk_pixbuf_loader_new_with_type("png", NULL);
+  if (!l)
+    return NULL;
+  gsize n = 0;
+  const guchar *d = g_bytes_get_data(png, &n);
+  gboolean wrote = gdk_pixbuf_loader_write(l, d, n, NULL);
+  gboolean closed = gdk_pixbuf_loader_close(l, NULL);
+  GdkPixbuf *pb = wrote && closed ? gdk_pixbuf_loader_get_pixbuf(l) : NULL;
+  GdkPixbuf *out = NULL;
+  if (pb) {
+    int w = gdk_pixbuf_get_width(pb), h = gdk_pixbuf_get_height(pb);
+    double s = MIN(1.0, MIN((double)maxw / w, (double)maxh / h));
+    out = gdk_pixbuf_scale_simple(pb, MAX(1, (int)(w * s)),
+                                  MAX(1, (int)(h * s)), GDK_INTERP_BILINEAR);
+  }
+  g_object_unref(l);
+  return out;
+}
+
+static GtkWidget *image_widget(GdkPixbuf *pb, int scale) {
+  cairo_surface_t *cs = gdk_cairo_surface_create_from_pixbuf(pb, scale, NULL);
+  GtkWidget *img = gtk_image_new_from_surface(cs);
+  cairo_surface_destroy(cs);
+  gtk_style_context_add_class(gtk_widget_get_style_context(img), "thumb");
+  return img;
+}
+
+static GtkWidget *item_thumb(Item *it) {
+  int sc = gtk_widget_get_scale_factor(win);
+  if (!it->thumb || it->thumb_scale != sc) {
+    if (it->thumb)
+      g_object_unref(it->thumb);
+    it->thumb = png_thumb(it->png, THUMB_W * sc, THUMB_H * sc);
+    it->thumb_scale = sc;
+  }
+  return it->thumb ? image_widget(it->thumb, sc) : NULL;
+}
+
+/* First file of a files register: its name and folder. */
+static void files_head(const char *uris, char **name, char **dir) {
+  char *nl = strchr(uris, '\n');
+  char *u = nl ? g_strndup(uris, (gsize)(nl - uris)) : g_strdup(uris);
+  char *path = g_filename_from_uri(u, NULL, NULL);
+  g_free(u);
+  *name = path ? g_path_get_basename(path) : g_strdup("file");
+  char *d = path ? g_path_get_dirname(path) : g_strdup("");
+  *dir = tilde(d);
+  g_free(d);
+  g_free(path);
+}
+
+static char *size_text(gsize n) {
+  return n < 1024 * 1024 ? g_strdup_printf("%zu KiB", (n + 1023) / 1024)
+                         : g_strdup_printf("%.1f MiB", n / 1048576.0);
+}
+
+/* Title and preview line of a register (or of the clipboard). */
+static void describe(Kind kind, gboolean secret, const char *label,
+                     const char *text, GBytes *png, int w, int h, char **title,
+                     char **prev) {
+  char *o = NULL;
+  if (kind == KIND_IMAGE) {
+    gsize n = png ? g_bytes_get_size(png) : 0;
+    char *sz = size_text(n);
+    *title = g_strdup(label[0] ? label : "image");
+    *prev = secret ? g_strdup("•••••••• · secret image")
+                   : g_strdup_printf("%d×%d · %s", w, h, sz);
+    g_free(sz);
+  } else if (kind == KIND_FILES) {
+    char *name, *dir;
+    files_head(text, &name, &dir);
+    guint n = count_lines(text);
+    *title = g_strdup(label[0] ? label : name);
+    *prev = secret  ? g_strdup("•••••••• · secret files")
+            : n > 1 ? g_strdup_printf("%u files · %s", n, dir)
+                    : g_strdup_printf("file · %s", dir);
+    g_free(name);
+    g_free(dir);
+  } else {
+    *title = g_strdup(label[0] ? label
+                      : secret ? "(unnamed)"
+                               : first_line(text, &o));
+    g_clear_pointer(&o, g_free);
+    *prev = secret     ? g_strdup("•••••••• · secret")
+            : label[0] ? g_strdup(first_line(text, &o))
+                       : NULL;
+    g_free(o);
+  }
 }
 
 static void open_editor(int idx);
@@ -1037,13 +2374,13 @@ static gboolean disarm_delete(gpointer d) {
   return G_SOURCE_REMOVE;
 }
 
-/* Delete needs a second click within 3 s. */
+/* Delete needs a second click within 3 s (unless turned off). */
 static void on_delete(GtkButton *b, gpointer d) {
   (void)d;
   guint i = row_index(GTK_WIDGET(b));
   if (i >= items->len)
     return;
-  if (armed_delete != (int)i) {
+  if (cfg.confirm_delete && armed_delete != (int)i) {
     armed_delete = (int)i;
     gtk_style_context_add_class(gtk_widget_get_style_context(GTK_WIDGET(b)),
                                 "armed");
@@ -1064,6 +2401,7 @@ static void on_delete(GtkButton *b, gpointer d) {
   g_ptr_array_remove_index(items, i);
   store_save();
   rebuild_list();
+  clipbar_refresh();
 }
 
 static void on_move(GtkButton *b, gpointer d) {
@@ -1110,6 +2448,15 @@ static void on_row_state(GtkWidget *row, GtkStateFlags old, gpointer acts) {
       (f & (GTK_STATE_FLAG_PRELIGHT | GTK_STATE_FLAG_SELECTED)) != 0);
 }
 
+static GtkWidget *small_label(const char *text, const char *cls) {
+  GtkWidget *l = gtk_label_new(text);
+  gtk_label_set_xalign(GTK_LABEL(l), 0);
+  gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_END);
+  if (cls)
+    gtk_style_context_add_class(gtk_widget_get_style_context(l), cls);
+  return l;
+}
+
 static GtkWidget *make_row(guint idx) {
   Item *it = items->pdata[idx];
   GtkWidget *row = gtk_list_box_row_new();
@@ -1126,50 +2473,53 @@ static GtkWidget *make_row(guint idx) {
     gtk_style_context_add_class(bsc, "secret");
   gtk_box_pack_start(GTK_BOX(h), badge, FALSE, FALSE, 0);
 
+  if (it->kind == KIND_IMAGE && !it->secret) {
+    GtkWidget *t = item_thumb(it);
+    if (t) {
+      gtk_widget_set_valign(t, GTK_ALIGN_CENTER);
+      gtk_box_pack_start(GTK_BOX(h), t, FALSE, FALSE, 0);
+    }
+  } else if (it->kind == KIND_FILES) {
+    GtkWidget *t = gtk_image_new_from_icon_name(
+        count_lines(it->text) > 1 ? "folder-documents-symbolic"
+                                  : "text-x-generic-symbolic",
+        GTK_ICON_SIZE_LARGE_TOOLBAR);
+    gtk_style_context_add_class(gtk_widget_get_style_context(t), "kind");
+    gtk_widget_set_valign(t, GTK_ALIGN_CENTER);
+    gtk_box_pack_start(GTK_BOX(h), t, FALSE, FALSE, 0);
+  }
+
   GtkWidget *v = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
   gtk_widget_set_valign(v, GTK_ALIGN_CENTER);
-  char *o1 = NULL, *o2 = NULL;
-  const char *title = it->label[0] ? it->label
-                      : it->secret ? "(unnamed)"
-                                   : first_line(it->text, &o1);
-  GtkWidget *tl = gtk_label_new(title);
-  gtk_label_set_xalign(GTK_LABEL(tl), 0);
-  gtk_label_set_ellipsize(GTK_LABEL(tl), PANGO_ELLIPSIZE_END);
-  gtk_style_context_add_class(gtk_widget_get_style_context(tl), "title");
-  gtk_box_pack_start(GTK_BOX(v), tl, FALSE, FALSE, 0);
-
-  const char *prev = it->secret     ? "•••••••• · secret"
-                     : it->label[0] ? first_line(it->text, &o2)
-                                    : NULL;
-  if (prev && prev[0]) {
-    GtkWidget *pl = gtk_label_new(prev);
-    gtk_label_set_xalign(GTK_LABEL(pl), 0);
-    gtk_label_set_ellipsize(GTK_LABEL(pl), PANGO_ELLIPSIZE_END);
-    gtk_style_context_add_class(gtk_widget_get_style_context(pl), "preview");
-    gtk_box_pack_start(GTK_BOX(v), pl, FALSE, FALSE, 0);
-  }
-  g_free(o1);
-  g_free(o2);
+  char *title = NULL, *prev = NULL;
+  describe(it->kind, it->secret, it->label, it->text, it->png, it->w, it->h,
+           &title, &prev);
+  gtk_box_pack_start(GTK_BOX(v), small_label(title, "title"), FALSE, FALSE, 0);
+  if (prev && prev[0])
+    gtk_box_pack_start(GTK_BOX(v), small_label(prev, "preview"), FALSE, FALSE,
+                       0);
+  g_free(title);
+  g_free(prev);
   gtk_box_pack_start(GTK_BOX(h), v, TRUE, TRUE, 0);
 
   GtkWidget *acts = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_style_context_add_class(gtk_widget_get_style_context(acts), "actions");
   gtk_box_pack_start(GTK_BOX(acts),
-                     action_button("go-up", "move up", idx, G_CALLBACK(on_move),
-                                   GINT_TO_POINTER(-1)),
+                     action_button("go-up-symbolic", "move up", idx,
+                                   G_CALLBACK(on_move), GINT_TO_POINTER(-1)),
                      FALSE, FALSE, 0);
   gtk_box_pack_start(GTK_BOX(acts),
-                     action_button("go-down", "move down", idx,
+                     action_button("go-down-symbolic", "move down", idx,
                                    G_CALLBACK(on_move), GINT_TO_POINTER(1)),
                      FALSE, FALSE, 0);
-  gtk_box_pack_start(
-      GTK_BOX(acts),
-      action_button("document-edit", "edit", idx, G_CALLBACK(on_edit), NULL),
-      FALSE, FALSE, 0);
-  gtk_box_pack_start(
-      GTK_BOX(acts),
-      action_button("edit-delete", "delete", idx, G_CALLBACK(on_delete), NULL),
-      FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(acts),
+                     action_button("document-edit-symbolic", "edit", idx,
+                                   G_CALLBACK(on_edit), NULL),
+                     FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(acts),
+                     action_button("edit-delete-symbolic", "delete", idx,
+                                   G_CALLBACK(on_delete), NULL),
+                     FALSE, FALSE, 0);
   gtk_box_pack_end(GTK_BOX(h), acts, FALSE, FALSE, 0);
 
   gtk_container_add(GTK_CONTAINER(row), h);
@@ -1187,13 +2537,13 @@ static void rebuild_list(void) {
   for (guint i = 0; i < items->len; i++)
     gtk_container_add(GTK_CONTAINER(listbox), make_row(i));
 
-  char *msg =
-      store_broken
-          ? g_strdup_printf("~/.velloreg has a problem:\n%s.\n\nfix the file; "
-                            "nothing will be overwritten.",
-                            store_error ? store_error : "erro desconhecido")
-          : g_strdup("no registers yet.\nclick + to store "
-                     "r0.");
+  char *msg = store_broken
+                  ? g_strdup_printf("%s has a problem:\n%s.\n\nfix the file; "
+                                    "nothing will be overwritten.",
+                                    store_shown,
+                                    store_error ? store_error : "unknown error")
+                  : g_strdup("no registers yet.\nclick + to store r0,\nor pin "
+                             "the clipboard above.");
   gtk_label_set_text(GTK_LABEL(placeholder), msg);
   g_free(msg);
   update_status();
@@ -1213,9 +2563,13 @@ static gboolean filter_row(GtkListBoxRow *row, gpointer d) {
   char *reg = g_strdup_printf("r%u", idx);
   gboolean hit = strstr(nl, nq) != NULL || g_strcmp0(reg, nq) == 0;
   if (!hit && !it->secret) { /* never search inside secrets */
-    char *nt = g_utf8_casefold(it->text, -1);
+    char *hay = it->kind == KIND_FILES   ? uris_as(it->text, URIS_PATHS)
+                : it->kind == KIND_IMAGE ? g_strdup("image")
+                                         : g_strdup(it->text);
+    char *nt = g_utf8_casefold(hay, -1);
     hit = strstr(nt, nq) != NULL;
     g_free(nt);
+    g_free(hay);
   }
   g_free(reg);
   g_free(nq);
@@ -1245,8 +2599,16 @@ static GtkListBoxRow *first_visible_row(void) {
 static void on_row_activated(GtkListBox *lb, GtkListBoxRow *row, gpointer d) {
   (void)lb;
   (void)d;
-  copy_item(row_index(GTK_WIDGET(row)));
-  hide_popup();
+  guint i = row_index(GTK_WIDGET(row));
+  gboolean ok = copy_item(i);
+  if (ok && cfg.hide_after_copy) {
+    hide_popup();
+  } else {
+    char *m = ok ? g_strdup_printf("r%u copied", i)
+                 : g_strdup("could not copy (no clipboard access)");
+    flash(m);
+    g_free(m);
+  }
 }
 
 static void on_search_activate(GtkEntry *e, gpointer d) {
@@ -1257,9 +2619,178 @@ static void on_search_activate(GtkEntry *e, gpointer d) {
     on_row_activated(GTK_LIST_BOX(listbox), r, NULL);
 }
 
+/* ---- Clipboard bar and pinning ---- */
+static int find_same(Kind kind, const char *text, GBytes *png) {
+  for (guint i = 0; i < items->len; i++)
+    if (same_content(items->pdata[i], kind, text, png))
+      return (int)i;
+  return -1;
+}
+
+static void clipbar_show(Fetch *f) {
+  if (!f->found) {
+    gtk_widget_hide(clipbar);
+    return;
+  }
+  GList *kids = gtk_container_get_children(GTK_CONTAINER(clip_icon));
+  for (GList *l = kids; l; l = l->next)
+    gtk_widget_destroy(l->data);
+  g_list_free(kids);
+
+  GtkWidget *icon = NULL;
+  char *title = NULL, *prev = NULL;
+  int same = -1;
+  if (f->hidden) {
+    icon = gtk_image_new_from_icon_name("dialog-password-symbolic",
+                                        GTK_ICON_SIZE_LARGE_TOOLBAR);
+    prev = g_strdup("•••••••• · from a password manager");
+  } else {
+    same = find_same(f->kind, f->text, f->png);
+    describe(f->kind, FALSE, "", f->text ? f->text : "", f->png, f->w, f->h,
+             &title, &prev);
+    if (f->kind == KIND_IMAGE) {
+      int sc = gtk_widget_get_scale_factor(win);
+      GdkPixbuf *pb = png_thumb(f->png, THUMB_W * sc, THUMB_H * sc);
+      if (pb) {
+        icon = image_widget(pb, sc);
+        g_object_unref(pb);
+      }
+    } else {
+      icon = gtk_image_new_from_icon_name(f->kind == KIND_FILES
+                                              ? "text-x-generic-symbolic"
+                                              : "edit-paste-symbolic",
+                                          GTK_ICON_SIZE_LARGE_TOOLBAR);
+    }
+    if (f->kind == KIND_TEXT) { /* the text itself is the preview */
+      g_free(prev);
+      prev = title;
+      title = NULL;
+    } else if (title) {
+      char *both = g_strdup_printf("%s · %s", title, prev);
+      g_free(prev);
+      prev = both;
+    }
+  }
+  if (icon)
+    gtk_container_add(GTK_CONTAINER(clip_icon), icon);
+  gtk_label_set_text(GTK_LABEL(clip_prev), prev ? prev : "");
+  char *hint = same >= 0   ? g_strdup_printf("in r%d", same)
+               : f->secret ? g_strdup("pin as secret")
+                           : g_strdup("pin");
+  gtk_label_set_text(GTK_LABEL(clip_hint), hint);
+  gtk_widget_set_tooltip_text(
+      clipbar, same >= 0 ? "already pinned"
+                         : "pin what is on the clipboard as a new register");
+  gtk_widget_set_sensitive(clipbar, same < 0);
+  g_free(hint);
+  g_free(title);
+  wipe_free(prev);
+  gtk_widget_show_all(clip_icon);
+  gtk_widget_show(clipbar);
+}
+
+static guint clip_fetching; /* serial being fetched for the bar, or 0 */
+
+static void clipbar_fetched(Fetch *f) {
+  clip_fetching = 0;
+  if (f->serial != sel_serial || !popup_visible() || !cfg.show_clipboard) {
+    fetch_free(f);
+    if (popup_visible())
+      clipbar_refresh();
+    return;
+  }
+  fetch_free(cur);
+  cur = f;
+  clipbar_show(f);
+}
+
+static void clipbar_refresh(void) {
+  if (!cfg.show_clipboard || !popup_visible() || !sel_offer || dc_source) {
+    gtk_widget_hide(clipbar); /* off, empty, or our own copy */
+    return;
+  }
+  if (cur && cur->serial == sel_serial) {
+    clipbar_show(cur);
+    return;
+  }
+  if (clip_fetching == sel_serial)
+    return;
+  clip_fetching = sel_serial;
+  fetch_start(FALSE, clipbar_fetched);
+}
+
+static void pin_fetch(Fetch *f) {
+  if (!f->found || (!f->text && !f->png)) {
+    report(sel_offer ? "nothing to pin: no text, image or files on the "
+                       "clipboard"
+                     : "the clipboard is empty");
+    return;
+  }
+  int same = find_same(f->kind, f->text, f->png);
+  if (same >= 0) {
+    char *m = g_strdup_printf("already pinned as r%d", same);
+    report(m);
+    g_free(m);
+    return;
+  }
+  /* One retry: the first call may only reload outside changes. */
+  if (!store_ready_for_change() && !store_ready_for_change()) {
+    report("could not pin: the registers file has a problem");
+    return;
+  }
+  Item *it = g_new0(Item, 1);
+  it->kind = f->kind;
+  it->secret = f->secret;
+  it->text = g_strdup(f->text ? f->text : "");
+  it->png = f->png ? g_bytes_ref(f->png) : NULL;
+  it->w = f->w;
+  it->h = f->h;
+  if (f->secret) {
+    GDateTime *now = g_date_time_new_now_local();
+    it->label = g_date_time_format(now, "secret %Y-%m-%d %H:%M");
+    g_date_time_unref(now);
+  } else {
+    it->label = g_strdup("");
+  }
+  g_ptr_array_add(items, it);
+  gboolean ok = store_save();
+  rebuild_list();
+  char *m = ok ? g_strdup_printf("pinned as r%u", items->len - 1)
+               : g_strdup("could not save the registers file");
+  report(m);
+  g_free(m);
+  if (popup_visible())
+    clipbar_show(f);
+}
+
+static void pin_fetched(Fetch *f) {
+  pin_fetch(f);
+  fetch_free(f);
+}
+
+static void pin_clipboard(void) {
+  if (!dc_device) {
+    report("cannot read the clipboard (no data-control support)");
+    return;
+  }
+  if (cur && cur->serial == sel_serial && !cur->hidden && cur->found) {
+    pin_fetch(cur);
+    return;
+  }
+  fetch_start(TRUE, pin_fetched);
+}
+
+static void on_clipbar(GtkButton *b, gpointer d) {
+  (void)b;
+  (void)d;
+  pin_clipboard();
+}
+
 /* ---- Editor ---- */
 static void on_secret_toggled(GtkToggleButton *t, gpointer d) {
   (void)d;
+  if (edit_kind != KIND_TEXT)
+    return; /* images and files only change their flag */
   gboolean s = gtk_toggle_button_get_active(t);
   GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(ed_text));
   if (s) { /* move already typed text into the password field */
@@ -1274,25 +2805,91 @@ static void on_secret_toggled(GtkToggleButton *t, gpointer d) {
   gtk_stack_set_visible_child_name(GTK_STACK(ed_content), s ? "pass" : "text");
 }
 
+static void update_secret_label(void) {
+  char *s = g_strdup_printf(
+      "secret: hidden, kept out of Klipper history, cleared after %d s",
+      cfg.secret_secs);
+  gtk_button_set_label(GTK_BUTTON(ed_secret), s);
+  gtk_label_set_line_wrap(GTK_LABEL(gtk_bin_get_child(GTK_BIN(ed_secret))),
+                          TRUE);
+  g_free(s);
+}
+
+static void editor_media(Item *it) {
+  if (it->kind == KIND_IMAGE && !it->secret) {
+    int sc = gtk_widget_get_scale_factor(win);
+    GdkPixbuf *pb = png_thumb(it->png, (cfg.width - 40) * sc, 200 * sc);
+    if (pb) {
+      cairo_surface_t *cs = gdk_cairo_surface_create_from_pixbuf(pb, sc, NULL);
+      gtk_image_set_from_surface(GTK_IMAGE(ed_media_img), cs);
+      cairo_surface_destroy(cs);
+      g_object_unref(pb);
+    }
+  } else {
+    gtk_image_set_from_icon_name(GTK_IMAGE(ed_media_img),
+                                 it->secret ? "dialog-password-symbolic"
+                                 : it->kind == KIND_FILES
+                                     ? "folder-documents-symbolic"
+                                     : "image-x-generic-symbolic",
+                                 GTK_ICON_SIZE_DIALOG);
+  }
+  char *info;
+  if (it->secret) {
+    info = g_strdup("contents hidden (secret)");
+  } else if (it->kind == KIND_IMAGE) {
+    char *sz = size_text(g_bytes_get_size(it->png));
+    info = g_strdup_printf("image · %d×%d · %s", it->w, it->h, sz);
+    g_free(sz);
+  } else {
+    char *paths = uris_as(it->text, URIS_PATHS);
+    char **v = g_strsplit(paths, "\n", -1);
+    GString *s = g_string_new(NULL);
+    guint n = g_strv_length(v);
+    for (guint i = 0; i < n && i < 8; i++) {
+      char *t = tilde(v[i]);
+      g_string_append_printf(s, "%s%s", s->len ? "\n" : "", t);
+      g_free(t);
+    }
+    if (n > 8)
+      g_string_append_printf(s, "\n… and %u more", n - 8);
+    info = g_string_free(s, FALSE);
+    g_strfreev(v);
+    g_free(paths);
+  }
+  gtk_label_set_text(GTK_LABEL(ed_media_lbl), info);
+  g_free(info);
+}
+
 static void open_editor(int idx) {
   editing = idx;
   Item *it = (idx >= 0 && (guint)idx < items->len) ? items->pdata[idx] : NULL;
-  g_clear_pointer(&edit_orig_label, g_free);
+  clear_editor_fields();
   edit_orig_label = g_strdup(it ? it->label : "");
   edit_orig_secret = it ? it->secret : FALSE;
+  edit_kind = it ? it->kind : KIND_TEXT;
 
   char *title = it ? g_strdup_printf("edit r%d", idx)
                    : g_strdup_printf("new register · r%u", items->len);
   gtk_label_set_text(GTK_LABEL(ed_title), title);
   g_free(title);
   gtk_entry_set_text(GTK_ENTRY(ed_name), it ? it->label : "");
+  gboolean text_secret = it && it->kind == KIND_TEXT && it->secret;
   GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(ed_text));
-  gtk_text_buffer_set_text(buf, it && !it->secret ? it->text : "", -1);
-  gtk_entry_set_text(GTK_ENTRY(ed_pass), it && it->secret ? it->text : "");
+  gtk_text_buffer_set_text(
+      buf, it && it->kind == KIND_TEXT && !it->secret ? it->text : "", -1);
+  gtk_entry_set_text(GTK_ENTRY(ed_pass), text_secret ? it->text : "");
   gtk_entry_set_visibility(GTK_ENTRY(ed_pass), FALSE);
+  if (it && it->kind != KIND_TEXT) {
+    edit_media_text = g_strdup(it->text);
+    edit_media_png = it->png ? g_bytes_ref(it->png) : NULL;
+    editor_media(it);
+  }
+  update_secret_label();
   gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ed_secret), it && it->secret);
   gtk_stack_set_visible_child_name(GTK_STACK(ed_content),
-                                   it && it->secret ? "pass" : "text");
+                                   edit_kind != KIND_TEXT ? "media"
+                                   : text_secret          ? "pass"
+                                                          : "text");
   gtk_label_set_text(GTK_LABEL(ed_error), "");
   gtk_stack_set_visible_child_name(GTK_STACK(stack), "edit");
   gtk_widget_grab_focus(ed_name);
@@ -1322,9 +2919,12 @@ static void on_save(GtkButton *b, gpointer d) {
   (void)b;
   (void)d;
   gboolean secret = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(ed_secret));
+  gboolean media = edit_kind != KIND_TEXT;
   const char *name = gtk_entry_get_text(GTK_ENTRY(ed_name));
-  char *content;
-  if (secret) {
+  char *content = NULL;
+  if (media) {
+    content = g_strdup(edit_media_text ? edit_media_text : "");
+  } else if (secret) {
     content = g_strdup(gtk_entry_get_text(GTK_ENTRY(ed_pass)));
   } else {
     GtkTextBuffer *buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(ed_text));
@@ -1333,12 +2933,12 @@ static void on_save(GtkButton *b, gpointer d) {
     content = gtk_text_buffer_get_text(buf, &a, &z, FALSE);
   }
   const char *problem = NULL;
-  if (!content[0])
+  if (!media && !content[0])
     problem = "the content is empty.";
   else if (secret && !name[0])
     problem = "give the secret register a name.";
   else if (store_broken)
-    problem = "~/.velloreg has a problem; nothing was saved.";
+    problem = "the registers file has a problem; nothing was saved.";
   if (problem) {
     gtk_label_set_text(GTK_LABEL(ed_error), problem);
     wipe_free(content);
@@ -1346,20 +2946,21 @@ static void on_save(GtkButton *b, gpointer d) {
   }
 
   /* Pick up outside edits first; if the register we were editing changed
-   * underneath us, keep the user's text as a new register instead. */
+   * underneath us, keep the user's version as a new register instead. */
   gboolean as_new = FALSE;
   if (reload_pending || disk_changed()) {
     store_reload();
     if (store_broken) {
       gtk_label_set_text(GTK_LABEL(ed_error),
-                         "~/.velloreg has a problem now; nothing was saved.");
+                         "the registers file has a problem now; nothing was "
+                         "saved.");
       wipe_free(content);
       return;
     }
     if (editing >= 0) {
-      Item *cur = (guint)editing < items->len ? items->pdata[editing] : NULL;
-      if (!cur || g_strcmp0(cur->label, edit_orig_label) != 0 ||
-          cur->secret != edit_orig_secret) {
+      Item *c = (guint)editing < items->len ? items->pdata[editing] : NULL;
+      if (!c || g_strcmp0(c->label, edit_orig_label) != 0 ||
+          c->secret != edit_orig_secret || c->kind != edit_kind) {
         editing = -1;
         as_new = TRUE;
       }
@@ -1373,6 +2974,11 @@ static void on_save(GtkButton *b, gpointer d) {
     wipe_free(it->text);
   } else {
     it = g_new0(Item, 1);
+    it->kind = edit_kind;
+    if (media && edit_media_png) {
+      it->png = g_bytes_ref(edit_media_png);
+      png_size(it->png, &it->w, &it->h);
+    }
     g_ptr_array_add(items, it);
   }
   it->label = g_strdup(name);
@@ -1382,9 +2988,18 @@ static void on_save(GtkButton *b, gpointer d) {
   rebuild_list();
   close_editor();
   if (!ok)
-    flash("could not save ~/.velloreg");
+    flash("could not save the registers file");
   else if (as_new)
     flash("original changed on disk: saved as new");
+}
+
+static void open_settings(const char *page);
+
+static void on_gear(GtkButton *b, gpointer d) {
+  (void)b;
+  (void)d;
+  hide_popup();
+  open_settings(NULL);
 }
 
 static gboolean on_key(GtkWidget *w, GdkEventKey *ev, gpointer d) {
@@ -1406,68 +3021,18 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, gpointer d) {
     }
     return TRUE;
   }
-  return FALSE;
-}
-
-/* ---- Look: Dracula palette, Velloware identity ---- */
-static const char css[] =
-    "window.velloreg { background-color: transparent; }\n"
-    ".vr-frame { background-color: rgba(40,42,54,0.62); color: #f8f8f2;"
-    "  border-radius: 12px; border: 1px solid rgba(189,147,249,0.30);"
-    "  padding: 8px; }\n"
-    ".vr-frame list, .vr-frame list row, .vr-frame scrolledwindow,"
-    ".vr-frame viewport, .vr-frame stack, .vr-frame textview,"
-    ".vr-frame textview text { background-color: transparent; }\n"
-    ".vr-frame list, .vr-frame scrolledwindow, .vr-frame viewport"
-    "  { border: none; box-shadow: none; }\n"
-    ".vr-frame entry, .vr-frame .editbox { background-color: "
-    "rgba(25,26,33,0.55);"
-    "  color: #f8f8f2; border: 1px solid rgba(98,114,164,0.55);"
-    "  border-radius: 6px; box-shadow: none; caret-color: #ff79c6; }\n"
-    ".vr-frame entry:focus { border-color: #bd93f9; }\n"
-    ".vr-frame .editbox { padding: 6px; }\n"
-    ".vr-frame list row { border-radius: 8px; padding: 6px 8px;"
-    "  margin: 1px 0; color: #f8f8f2; }\n"
-    ".vr-frame list row:hover { background-color: rgba(189,147,249,0.14); }\n"
-    ".vr-frame list row:selected, .vr-frame list row:selected:focus"
-    "  { background-color: rgba(189,147,249,0.30); }\n"
-    ".vr-frame .reg { font-family: monospace; font-weight: bold;"
-    "  color: #bd93f9; background-color: rgba(189,147,249,0.13);"
-    "  border-radius: 5px; padding: 2px 6px; min-width: 22px; }\n"
-    ".vr-frame .reg.secret { color: #ff79c6;"
-    "  background-color: rgba(255,121,198,0.13); }\n"
-    ".vr-frame .title { font-weight: bold; }\n"
-    ".vr-frame .preview { color: #8b97c6; font-family: monospace;"
-    "  font-size: smaller; }\n"
-    ".vr-frame .actions button { min-width: 24px; min-height: 24px;"
-    "  padding: 2px; border-radius: 5px; }\n"
-    ".vr-frame .actions button.armed { background-image: none;"
-    "  background-color: rgba(255,85,85,0.45); }\n"
-    ".vr-frame .placeholder { color: #8b97c6; font-family: monospace;"
-    "  padding: 40px 12px; }\n"
-    ".vr-frame .heading { font-family: monospace; font-weight: bold;"
-    "  color: #bd93f9; margin: 4px 2px 8px 2px; }\n"
-    ".vr-frame .footer { font-family: monospace; font-size: smaller;"
-    "  color: #6272a4; padding-top: 6px; margin-top: 6px;"
-    "  border-top: 1px solid rgba(98,114,164,0.28); }\n"
-    ".vr-frame .footer .warn { color: #ffb86c; }\n"
-    ".vr-frame .vr-error { color: #ff5555; }\n"
-    ".vr-frame button.suggested-action { background-image: none;"
-    "  background-color: #bd93f9; color: #282a36; border-color: #bd93f9; }\n"
-    ".vr-frame check:checked { background-image: none;"
-    "  background-color: #ff79c6; border-color: #ff79c6; }\n";
-
-static void load_css(void) {
-  GtkCssProvider *p = gtk_css_provider_new();
-  GError *err = NULL;
-  if (!gtk_css_provider_load_from_data(p, css, -1, &err)) {
-    g_warning("velloreg: CSS error: %s", err->message);
-    g_error_free(err);
+  /* Ctrl+P pins the clipboard; Ctrl+, opens the settings. */
+  if (!editor_open() && (ev->state & GDK_CONTROL_MASK)) {
+    if (ev->keyval == GDK_KEY_p) {
+      pin_clipboard();
+      return TRUE;
+    }
+    if (ev->keyval == GDK_KEY_comma) {
+      on_gear(NULL, NULL);
+      return TRUE;
+    }
   }
-  gtk_style_context_add_provider_for_screen(
-      gdk_screen_get_default(), GTK_STYLE_PROVIDER(p),
-      GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-  g_object_unref(p);
+  return FALSE;
 }
 
 static GtkWidget *flat_icon_button(const char *icon, const char *tip,
@@ -1477,6 +3042,48 @@ static GtkWidget *flat_icon_button(const char *icon, const char *tip,
   gtk_button_set_relief(GTK_BUTTON(b), GTK_RELIEF_NONE);
   gtk_widget_set_tooltip_text(b, tip);
   g_signal_connect(b, "clicked", cb, NULL);
+  return b;
+}
+
+/* The gear is drawn here, so it looks the same in every icon theme. */
+static const char gear_svg[] =
+    "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'>"
+    "<circle cx='8' cy='8' r='4.1' fill='none' stroke='#f8f8f2' "
+    "stroke-width='2'/><g fill='#f8f8f2'>"
+    "<rect x='6.9' y='0.9' width='2.2' height='3' rx='0.5'/>"
+    "<rect x='6.9' y='0.9' width='2.2' height='3' rx='0.5' "
+    "transform='rotate(45 8 8)'/>"
+    "<rect x='6.9' y='0.9' width='2.2' height='3' rx='0.5' "
+    "transform='rotate(90 8 8)'/>"
+    "<rect x='6.9' y='0.9' width='2.2' height='3' rx='0.5' "
+    "transform='rotate(135 8 8)'/>"
+    "<rect x='6.9' y='0.9' width='2.2' height='3' rx='0.5' "
+    "transform='rotate(180 8 8)'/>"
+    "<rect x='6.9' y='0.9' width='2.2' height='3' rx='0.5' "
+    "transform='rotate(225 8 8)'/>"
+    "<rect x='6.9' y='0.9' width='2.2' height='3' rx='0.5' "
+    "transform='rotate(270 8 8)'/>"
+    "<rect x='6.9' y='0.9' width='2.2' height='3' rx='0.5' "
+    "transform='rotate(315 8 8)'/></g></svg>";
+
+static GtkWidget *gear_button(void) {
+  GtkWidget *b = flat_icon_button("emblem-system-symbolic", "settings (Ctrl+,)",
+                                  G_CALLBACK(on_gear));
+  int sc = gtk_widget_get_scale_factor(win);
+  GdkPixbufLoader *l = gdk_pixbuf_loader_new_with_type("svg", NULL);
+  if (!l)
+    return b; /* no SVG loader: keep the theme's icon */
+  gdk_pixbuf_loader_set_size(l, 16 * sc, 16 * sc);
+  gboolean wrote = gdk_pixbuf_loader_write(l, (const guchar *)gear_svg,
+                                           sizeof gear_svg - 1, NULL);
+  gboolean closed = gdk_pixbuf_loader_close(l, NULL);
+  GdkPixbuf *pb = wrote && closed ? gdk_pixbuf_loader_get_pixbuf(l) : NULL;
+  if (pb) {
+    cairo_surface_t *cs = gdk_cairo_surface_create_from_pixbuf(pb, sc, NULL);
+    gtk_button_set_image(GTK_BUTTON(b), gtk_image_new_from_surface(cs));
+    cairo_surface_destroy(cs);
+  }
+  g_object_unref(l);
   return b;
 }
 
@@ -1503,9 +3110,9 @@ static void build_window(void) {
                                 GTK_LAYER_SHELL_KEYBOARD_MODE_ON_DEMAND);
   }
 
-  GtkWidget *frame = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  frame = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_style_context_add_class(gtk_widget_get_style_context(frame), "vr-frame");
-  gtk_widget_set_size_request(frame, WIN_W, WIN_H);
+  gtk_widget_set_size_request(frame, cfg.width, cfg.height);
   gtk_container_add(GTK_CONTAINER(win), frame);
 
   stack = gtk_stack_new();
@@ -1515,15 +3122,42 @@ static void build_window(void) {
 
   /* Page: list */
   GtkWidget *lp = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
-  GtkWidget *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+  GtkWidget *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 2);
   search = gtk_search_entry_new();
   gtk_entry_set_placeholder_text(GTK_ENTRY(search), "search registers…");
   gtk_box_pack_start(GTK_BOX(hdr), search, TRUE, TRUE, 0);
-  gtk_box_pack_start(
-      GTK_BOX(hdr),
-      flat_icon_button("list-add", "store a new register", G_CALLBACK(on_add)),
-      FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(hdr),
+                     flat_icon_button("list-add-symbolic",
+                                      "store a new register",
+                                      G_CALLBACK(on_add)),
+                     FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(hdr), gear_button(), FALSE, FALSE, 0);
   gtk_box_pack_start(GTK_BOX(lp), hdr, FALSE, FALSE, 0);
+
+  /* What is on the clipboard now, one click from becoming a register. */
+  clipbar = gtk_button_new();
+  gtk_button_set_relief(GTK_BUTTON(clipbar), GTK_RELIEF_NONE);
+  gtk_widget_set_can_focus(clipbar, FALSE);
+  gtk_style_context_add_class(gtk_widget_get_style_context(clipbar), "clipbar");
+  GtkWidget *cb = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  clip_icon = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_set_valign(clip_icon, GTK_ALIGN_CENTER);
+  gtk_box_pack_start(GTK_BOX(cb), clip_icon, FALSE, FALSE, 0);
+  GtkWidget *cv = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_set_valign(cv, GTK_ALIGN_CENTER);
+  gtk_box_pack_start(GTK_BOX(cv), small_label("clipboard", "cliptag"), FALSE,
+                     FALSE, 0);
+  clip_prev = small_label("", "preview");
+  gtk_box_pack_start(GTK_BOX(cv), clip_prev, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(cb), cv, TRUE, TRUE, 0);
+  clip_hint = small_label("pin", "pin");
+  gtk_widget_set_valign(clip_hint, GTK_ALIGN_CENTER);
+  gtk_box_pack_end(GTK_BOX(cb), clip_hint, FALSE, FALSE, 0);
+  gtk_container_add(GTK_CONTAINER(clipbar), cb);
+  gtk_widget_show_all(cb);
+  g_signal_connect(clipbar, "clicked", G_CALLBACK(on_clipbar), NULL);
+  gtk_box_pack_start(GTK_BOX(lp), clipbar, FALSE, FALSE, 0);
+  gtk_widget_set_no_show_all(clipbar, TRUE);
 
   GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
   gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER,
@@ -1579,12 +3213,21 @@ static void build_window(void) {
   gtk_entry_set_placeholder_text(GTK_ENTRY(ed_pass), "password / secret");
   gtk_box_pack_start(GTK_BOX(pbox), ed_pass, FALSE, FALSE, 0);
   gtk_stack_add_named(GTK_STACK(ed_content), pbox, "pass");
+  GtkWidget *mbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+  gtk_style_context_add_class(gtk_widget_get_style_context(mbox), "editbox");
+  ed_media_img = gtk_image_new();
+  gtk_box_pack_start(GTK_BOX(mbox), ed_media_img, TRUE, TRUE, 0);
+  ed_media_lbl = gtk_label_new("");
+  gtk_label_set_line_wrap(GTK_LABEL(ed_media_lbl), TRUE);
+  gtk_label_set_line_wrap_mode(GTK_LABEL(ed_media_lbl), PANGO_WRAP_WORD_CHAR);
+  gtk_style_context_add_class(gtk_widget_get_style_context(ed_media_lbl),
+                              "media");
+  gtk_box_pack_start(GTK_BOX(mbox), ed_media_lbl, FALSE, FALSE, 0);
+  gtk_stack_add_named(GTK_STACK(ed_content), mbox, "media");
   gtk_box_pack_start(GTK_BOX(ep), ed_content, TRUE, TRUE, 0);
 
-  ed_secret = gtk_check_button_new_with_label(
-      "secret: hidden, kept out of Klipper history, cleared after 30 s");
-  gtk_label_set_line_wrap(GTK_LABEL(gtk_bin_get_child(GTK_BIN(ed_secret))),
-                          TRUE);
+  ed_secret = gtk_check_button_new_with_label("secret");
+  update_secret_label();
   g_signal_connect(ed_secret, "toggled", G_CALLBACK(on_secret_toggled), NULL);
   gtk_box_pack_start(GTK_BOX(ep), ed_secret, FALSE, FALSE, 0);
 
@@ -1611,12 +3254,9 @@ static void build_window(void) {
   /* Footer: wordmark + status */
   GtkWidget *foot = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   gtk_style_context_add_class(gtk_widget_get_style_context(foot), "footer");
-  GtkWidget *brand = gtk_label_new(NULL);
-  gtk_label_set_markup(GTK_LABEL(brand),
-                       "<span foreground='#bd93f9' weight='bold'>vello</span>"
-                       "<span foreground='#f8f8f2' weight='bold'>reg</span>"
-                       "<span foreground='#ff79c6'>_</span>");
-  gtk_box_pack_start(GTK_BOX(foot), brand, FALSE, FALSE, 0);
+  brand_lbl = gtk_label_new(NULL);
+  update_brand();
+  gtk_box_pack_start(GTK_BOX(foot), brand_lbl, FALSE, FALSE, 0);
   status_lbl = gtk_label_new("");
   gtk_label_set_ellipsize(GTK_LABEL(status_lbl), PANGO_ELLIPSIZE_END);
   gtk_label_set_xalign(GTK_LABEL(status_lbl), 1);
@@ -1635,6 +3275,367 @@ static void build_window(void) {
   gtk_widget_realize(win);
 }
 
+/* ---- Global shortcuts (KDE kglobalaccel) ----
+ * Registered like any KDE app's, so they also show up (and can be changed)
+ * in System Settings > Keyboard > Shortcuts. Keys are Qt key codes. */
+#define QT_SHIFT 0x02000000
+#define QT_CTRL 0x04000000
+#define QT_ALT 0x08000000
+#define QT_META 0x10000000
+#define QT_MODS (QT_SHIFT | QT_CTRL | QT_ALT | QT_META)
+#define QT_F1 0x01000030
+#define KGA_IS_DEFAULT 1u
+#define KGA_SET_PRESENT 2u
+#define KGA_NO_AUTOLOAD 4u
+
+typedef struct {
+  const char *id, *friendly;
+  int def, cur;
+  GtkWidget *btn;
+} Action;
+
+enum { ACT_TRAY, ACT_POINTER, ACT_PIN, N_ACTIONS };
+static Action actions[N_ACTIONS] = {
+    {"open-tray", "Open velloreg next to the tray", QT_META | QT_CTRL | 'V', 0,
+     NULL},
+    {"open-pointer", "Open velloreg at the mouse pointer",
+     QT_META | QT_ALT | 'V', 0, NULL},
+    {"pin-clipboard", "Pin the clipboard to velloreg", 0, 0, NULL},
+};
+static gboolean kga_ok;
+static int recording = -1; /* action whose keys are being recorded */
+
+static GVariant *action_id(int a) {
+  const char *v[] = {APP_NAME, actions[a].id, APP_NAME, actions[a].friendly};
+  return g_variant_new_strv(v, 4);
+}
+
+static GVariant *keys_v(int k) {
+  gint32 x = k;
+  return g_variant_new_fixed_array(G_VARIANT_TYPE_INT32, &x, k ? 1 : 0,
+                                   sizeof x);
+}
+
+static GVariant *kga_call(const char *method, GVariant *params,
+                          const char *reply) {
+  GError *e = NULL;
+  GVariant *r = g_dbus_connection_call_sync(
+      bus, "org.kde.kglobalaccel", "/kglobalaccel", "org.kde.KGlobalAccel",
+      method, params, reply ? G_VARIANT_TYPE(reply) : NULL,
+      G_DBUS_CALL_FLAGS_NONE, 2000, NULL, &e);
+  if (!r) {
+    g_message("velloreg: kglobalaccel %s: %s", method, e->message);
+    g_error_free(e);
+  }
+  return r;
+}
+
+/* (ai) -> its first key, or 0. */
+static int first_key(GVariant *r) {
+  GVariant *a = g_variant_get_child_value(r, 0);
+  gsize n = 0;
+  const gint32 *v = g_variant_get_fixed_array(a, &n, sizeof(gint32));
+  int k = n ? v[0] : 0;
+  g_variant_unref(a);
+  return k;
+}
+
+static char *shortcut_text(int k) {
+  if (!k)
+    return g_strdup("not set");
+  static const struct {
+    int key;
+    const char *name;
+  } names[] = {
+      {0x20, "Space"},           {0x01000000, "Esc"},    {0x01000001, "Tab"},
+      {0x01000003, "Backspace"}, {0x01000004, "Return"}, {0x01000005, "Enter"},
+      {0x01000006, "Ins"},       {0x01000007, "Del"},    {0x01000008, "Pause"},
+      {0x01000009, "Print"},     {0x01000010, "Home"},   {0x01000011, "End"},
+      {0x01000012, "Left"},      {0x01000013, "Up"},     {0x01000014, "Right"},
+      {0x01000015, "Down"},      {0x01000016, "PgUp"},   {0x01000017, "PgDown"},
+      {0x01000055, "Menu"}};
+  GString *s = g_string_new(NULL);
+  if (k & QT_META)
+    g_string_append(s, "Meta+");
+  if (k & QT_CTRL)
+    g_string_append(s, "Ctrl+");
+  if (k & QT_ALT)
+    g_string_append(s, "Alt+");
+  if (k & QT_SHIFT)
+    g_string_append(s, "Shift+");
+  int key = k & ~QT_MODS;
+  const char *name = NULL;
+  for (size_t i = 0; i < G_N_ELEMENTS(names) && !name; i++)
+    if (names[i].key == key)
+      name = names[i].name;
+  if (name)
+    g_string_append(s, name);
+  else if (key >= QT_F1 && key < QT_F1 + 35)
+    g_string_append_printf(s, "F%d", key - QT_F1 + 1);
+  else if (key > 0x20 && key < 0x7f)
+    g_string_append_c(s, (char)key);
+  else
+    g_string_append_printf(s, "0x%x", key);
+  return g_string_free(s, FALSE);
+}
+
+/* GDK keyval (as typed without Shift) -> Qt key, or 0. */
+static int qt_key(guint kv) {
+  static const struct {
+    guint gdk;
+    int qt;
+  } map[] = {{GDK_KEY_Tab, 0x01000001},      {GDK_KEY_Return, 0x01000004},
+             {GDK_KEY_KP_Enter, 0x01000005}, {GDK_KEY_Insert, 0x01000006},
+             {GDK_KEY_Pause, 0x01000008},    {GDK_KEY_Print, 0x01000009},
+             {GDK_KEY_Home, 0x01000010},     {GDK_KEY_End, 0x01000011},
+             {GDK_KEY_Left, 0x01000012},     {GDK_KEY_Up, 0x01000013},
+             {GDK_KEY_Right, 0x01000014},    {GDK_KEY_Down, 0x01000015},
+             {GDK_KEY_Page_Up, 0x01000016},  {GDK_KEY_Page_Down, 0x01000017},
+             {GDK_KEY_Menu, 0x01000055},     {GDK_KEY_Delete, 0x01000007},
+             {GDK_KEY_BackSpace, 0x01000003}};
+  if (kv >= 'a' && kv <= 'z')
+    return (int)(kv - 'a' + 'A');
+  if (kv >= 0x20 && kv < 0x7f)
+    return (int)kv;
+  if (kv >= GDK_KEY_F1 && kv <= GDK_KEY_F35)
+    return QT_F1 + (int)(kv - GDK_KEY_F1);
+  for (size_t i = 0; i < G_N_ELEMENTS(map); i++)
+    if (map[i].gdk == kv)
+      return map[i].qt;
+  return 0;
+}
+
+static void shortcut_labels(void) {
+  for (int a = 0; a < N_ACTIONS; a++) {
+    if (!actions[a].btn)
+      continue;
+    GtkStyleContext *sc = gtk_widget_get_style_context(actions[a].btn);
+    if (a == recording) {
+      gtk_button_set_label(GTK_BUTTON(actions[a].btn), "press keys…");
+      gtk_style_context_add_class(sc, "recording");
+    } else {
+      char *t = shortcut_text(actions[a].cur);
+      gtk_button_set_label(GTK_BUTTON(actions[a].btn), t);
+      gtk_style_context_remove_class(sc, "recording");
+      g_free(t);
+    }
+  }
+}
+
+/* Who already uses key k, for the error message. */
+static char *shortcut_owner(int k) {
+  GVariant *r =
+      kga_call("getGlobalShortcutsByKey", g_variant_new("(i)", k), NULL);
+  char *who = NULL;
+  if (r) {
+    GVariant *arr = g_variant_get_child_value(r, 0);
+    if (g_variant_n_children(arr) > 0) {
+      GVariant *e = g_variant_get_child_value(arr, 0);
+      const char *comp = NULL, *name = NULL;
+      g_variant_get_child(e, 3, "&s", &comp);
+      g_variant_get_child(e, 1, "&s", &name);
+      who = g_strdup_printf("%s: %s", comp, name);
+      g_variant_unref(e);
+    }
+    g_variant_unref(arr);
+    g_variant_unref(r);
+  }
+  return who ? who : g_strdup("another shortcut");
+}
+
+/* Sets action a to key k (0 clears it). */
+static gboolean shortcut_set(int a, int k, char **why) {
+  if (!kga_ok) {
+    *why = g_strdup("KDE's global shortcut service is not available");
+    return FALSE;
+  }
+  if (k) {
+    for (int b = 0; b < N_ACTIONS; b++) /* moving a key between our actions */
+      if (b != a && actions[b].cur == k) {
+        GVariant *r =
+            kga_call("setShortcut",
+                     g_variant_new("(@as@aiu)", action_id(b), keys_v(0),
+                                   KGA_SET_PRESENT | KGA_NO_AUTOLOAD),
+                     "(ai)");
+        if (r) {
+          actions[b].cur = first_key(r);
+          g_variant_unref(r);
+        }
+      }
+    gboolean free_key = TRUE;
+    GVariant *r = kga_call("isGlobalShortcutAvailable",
+                           g_variant_new("(is)", k, APP_NAME), "(b)");
+    if (r) {
+      g_variant_get(r, "(b)", &free_key);
+      g_variant_unref(r);
+    }
+    if (!free_key) {
+      char *t = shortcut_text(k), *who = shortcut_owner(k);
+      *why = g_strdup_printf("%s is taken by %s", t, who);
+      g_free(t);
+      g_free(who);
+      return FALSE;
+    }
+  }
+  GVariant *r = kga_call("setShortcut",
+                         g_variant_new("(@as@aiu)", action_id(a), keys_v(k),
+                                       KGA_SET_PRESENT | KGA_NO_AUTOLOAD),
+                         "(ai)");
+  if (!r) {
+    *why = g_strdup("KDE did not answer");
+    return FALSE;
+  }
+  actions[a].cur = first_key(r);
+  g_variant_unref(r);
+  if (actions[a].cur != k) {
+    char *t = shortcut_text(k);
+    *why = g_strdup_printf("KDE refused %s", t);
+    g_free(t);
+    return FALSE;
+  }
+  return TRUE;
+}
+
+static void on_kga_pressed(GDBusConnection *c, const gchar *sender,
+                           const gchar *path, const gchar *iface,
+                           const gchar *sig, GVariant *p, gpointer d) {
+  (void)c;
+  (void)sender;
+  (void)path;
+  (void)iface;
+  (void)sig;
+  (void)d;
+  const char *comp = NULL, *act = NULL;
+  gint64 ts = 0;
+  g_variant_get(p, "(&s&sx)", &comp, &act, &ts);
+  if (g_strcmp0(comp, APP_NAME) != 0)
+    return;
+  if (g_str_equal(act, actions[ACT_TRAY].id))
+    toggle_popup(PLACE_TRAY, 0, 0, FALSE);
+  else if (g_str_equal(act, actions[ACT_POINTER].id))
+    toggle_at_pointer();
+  else if (g_str_equal(act, actions[ACT_PIN].id))
+    pin_clipboard();
+}
+
+/* Changed in System Settings: keep our buttons in step. */
+static void on_kga_changed(GDBusConnection *c, const gchar *sender,
+                           const gchar *path, const gchar *iface,
+                           const gchar *sig, GVariant *p, gpointer d) {
+  (void)c;
+  (void)sender;
+  (void)path;
+  (void)iface;
+  (void)d;
+  GVariant *idv = g_variant_get_child_value(p, 0);
+  gsize n = 0;
+  const char **id = g_variant_get_strv(idv, &n);
+  int k = 0;
+  if (g_str_equal(sig, "yourShortcutGotChanged")) {
+    GVariant *kv = g_variant_get_child_value(p, 1);
+    gsize m = 0;
+    const gint32 *v = g_variant_get_fixed_array(kv, &m, sizeof(gint32));
+    k = m ? v[0] : 0;
+    g_variant_unref(kv);
+  } else { /* yourShortcutsChanged: a(ai) */
+    GVariant *kv = g_variant_get_child_value(p, 1);
+    if (g_variant_n_children(kv) > 0) {
+      GVariant *seq = g_variant_get_child_value(kv, 0);
+      k = first_key(seq);
+      g_variant_unref(seq);
+    }
+    g_variant_unref(kv);
+  }
+  if (n >= 2 && g_str_equal(id[0], APP_NAME))
+    for (int a = 0; a < N_ACTIONS; a++)
+      if (g_str_equal(id[1], actions[a].id))
+        actions[a].cur = k;
+  g_free(id);
+  g_variant_unref(idv);
+  shortcut_labels();
+}
+
+static void shortcuts_start(void) {
+  for (int a = 0; a < N_ACTIONS; a++) {
+    GVariant *r =
+        kga_call("doRegister", g_variant_new("(@as)", action_id(a)), NULL);
+    if (!r)
+      return;
+    g_variant_unref(r);
+    r = kga_call("setShortcut",
+                 g_variant_new("(@as@aiu)", action_id(a),
+                               keys_v(actions[a].def), KGA_IS_DEFAULT),
+                 "(ai)");
+    if (r)
+      g_variant_unref(r);
+    /* Present; keeps whatever the user chose before (or the default). */
+    r = kga_call("setShortcut",
+                 g_variant_new("(@as@aiu)", action_id(a),
+                               keys_v(actions[a].def), KGA_SET_PRESENT),
+                 "(ai)");
+    if (r) {
+      actions[a].cur = first_key(r);
+      g_variant_unref(r);
+    }
+  }
+  kga_ok = TRUE;
+  GVariant *r = kga_call("getComponent", g_variant_new("(s)", APP_NAME), "(o)");
+  if (r) {
+    const char *path = NULL;
+    g_variant_get(r, "(&o)", &path);
+    g_dbus_connection_signal_subscribe(
+        bus, "org.kde.kglobalaccel", "org.kde.kglobalaccel.Component",
+        "globalShortcutPressed", path, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+        on_kga_pressed, NULL, NULL);
+    g_variant_unref(r);
+  }
+  g_dbus_connection_signal_subscribe(
+      bus, "org.kde.kglobalaccel", "org.kde.KGlobalAccel",
+      "yourShortcutGotChanged", "/kglobalaccel", NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+      on_kga_changed, NULL, NULL);
+  g_dbus_connection_signal_subscribe(
+      bus, "org.kde.kglobalaccel", "org.kde.KGlobalAccel",
+      "yourShortcutsChanged", "/kglobalaccel", NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+      on_kga_changed, NULL, NULL);
+}
+
+static void block_shortcuts(gboolean on) {
+  GVariant *r =
+      kga_call("blockGlobalShortcuts", g_variant_new("(b)", on), NULL);
+  if (r)
+    g_variant_unref(r);
+}
+
+static void shortcuts_stop(void) {
+  if (!kga_ok)
+    return;
+  if (recording >= 0)
+    block_shortcuts(FALSE);
+  for (int a = 0; a < N_ACTIONS; a++) {
+    GVariant *r =
+        kga_call("setInactive", g_variant_new("(@as)", action_id(a)), NULL);
+    if (r)
+      g_variant_unref(r);
+  }
+}
+
+/* ---- Notifications ---- */
+static void notify(const char *body) {
+  if (!bus)
+    return;
+  GVariantBuilder hints;
+  g_variant_builder_init(&hints, G_VARIANT_TYPE("a{sv}"));
+  g_variant_builder_add(&hints, "{sv}", "transient",
+                        g_variant_new_boolean(TRUE));
+  g_dbus_connection_call(
+      bus, "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+      "org.freedesktop.Notifications", "Notify",
+      g_variant_new("(susss@as@a{sv}i)", APP_NAME, 0u, APP_NAME, APP_NAME, body,
+                    g_variant_new_strv(NULL, 0), g_variant_builder_end(&hints),
+                    2500),
+      NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
+}
+
 /* ---- Tray icon (StatusNotifierItem) ---- */
 static const char sni_xml[] =
     "<node><interface name='org.kde.StatusNotifierItem'>"
@@ -1644,6 +3645,7 @@ static const char sni_xml[] =
     "<property name='Status' type='s' access='read'/>"
     "<property name='WindowId' type='i' access='read'/>"
     "<property name='IconName' type='s' access='read'/>"
+    "<property name='IconPixmap' type='a(iiay)' access='read'/>"
     "<property name='IconThemePath' type='s' access='read'/>"
     "<property name='ToolTip' type='(sa(iiay)ss)' access='read'/>"
     "<property name='ItemIsMenu' type='b' access='read'/>"
@@ -1662,8 +3664,86 @@ static const char sni_xml[] =
 
 static char *sni_name;
 static char *icon_dir;
+static GVariant *icon_pixmap; /* a(iiay) for an icon file, or NULL */
+static char *icon_shown;      /* cfg.tray_icon as currently shown */
 
-/* Only toggles the popup: nothing on D-Bus ever exposes register contents. */
+static gboolean icon_is_file(const char *s) {
+  return s[0] == '/' || s[0] == '~';
+}
+
+/* GdkPixbuf (RGBA) -> SNI pixmap (ARGB32, network byte order). */
+static GVariant *pixmap_entry(GdkPixbuf *pb) {
+  GdkPixbuf *rgba = gdk_pixbuf_add_alpha(pb, FALSE, 0, 0, 0);
+  int w = gdk_pixbuf_get_width(rgba), h = gdk_pixbuf_get_height(rgba);
+  int rs = gdk_pixbuf_get_rowstride(rgba);
+  const guchar *px = gdk_pixbuf_read_pixels(rgba);
+  gsize n = (gsize)w * (gsize)h * 4;
+  guchar *out = g_malloc(n);
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++) {
+      const guchar *s = px + y * rs + x * 4;
+      guchar *o = out + ((gsize)y * (gsize)w + (gsize)x) * 4;
+      o[0] = s[3];
+      o[1] = s[0];
+      o[2] = s[1];
+      o[3] = s[2];
+    }
+  g_object_unref(rgba);
+  GVariant *data =
+      g_variant_new_from_data(G_VARIANT_TYPE("ay"), out, n, TRUE, g_free, out);
+  return g_variant_new("(ii@ay)", w, h, data);
+}
+
+static void tray_icon_load(void) {
+  g_clear_pointer(&icon_pixmap, g_variant_unref);
+  g_free(icon_shown);
+  icon_shown = g_strdup(cfg.tray_icon);
+  if (!icon_is_file(cfg.tray_icon))
+    return;
+  char *p = expand_path(cfg.tray_icon);
+  GVariantBuilder b;
+  g_variant_builder_init(&b, G_VARIANT_TYPE("a(iiay)"));
+  gboolean any = FALSE;
+  static const int sizes[] = {22, 32, 48, 64};
+  for (size_t i = 0; p && i < G_N_ELEMENTS(sizes); i++) {
+    GdkPixbuf *pb =
+        gdk_pixbuf_new_from_file_at_size(p, sizes[i], sizes[i], NULL);
+    if (!pb)
+      continue;
+    g_variant_builder_add_value(&b, pixmap_entry(pb));
+    g_object_unref(pb);
+    any = TRUE;
+  }
+  GVariant *v = g_variant_ref_sink(g_variant_builder_end(&b));
+  if (any)
+    icon_pixmap = v;
+  else {
+    g_variant_unref(v);
+    g_warning("velloreg: could not load the tray icon %s", cfg.tray_icon);
+  }
+  g_free(p);
+}
+
+static const char *tray_icon_name(void) {
+  if (icon_is_file(cfg.tray_icon))
+    return icon_pixmap ? "" : "velloreg-tray";
+  return cfg.tray_icon;
+}
+
+static void tray_icon_update(void) {
+  if (!bus || !g_strcmp0(icon_shown, cfg.tray_icon))
+    return;
+  tray_icon_load();
+  g_dbus_connection_emit_signal(bus, NULL, "/StatusNotifierItem",
+                                "org.kde.StatusNotifierItem", "NewIcon", NULL,
+                                NULL);
+  g_dbus_connection_emit_signal(bus, NULL, "/StatusNotifierItem",
+                                "org.kde.StatusNotifierItem", "NewToolTip",
+                                NULL, NULL);
+}
+
+/* Left click: popup. Middle click: pin the clipboard. Right click: settings.
+ * Nothing on D-Bus ever exposes register contents. */
 static void sni_method(GDBusConnection *c, const gchar *sender,
                        const gchar *path, const gchar *iface,
                        const gchar *method, GVariant *params,
@@ -1673,12 +3753,15 @@ static void sni_method(GDBusConnection *c, const gchar *sender,
   (void)path;
   (void)iface;
   (void)d;
-  if (g_strcmp0(method, "Activate") == 0 ||
-      g_strcmp0(method, "ContextMenu") == 0) {
-    gint x, y;
+  gint x = 0, y = 0;
+  if (g_variant_is_of_type(params, G_VARIANT_TYPE("(ii)")))
     g_variant_get(params, "(ii)", &x, &y);
-    toggle_popup(x, y, TRUE);
-  }
+  if (g_str_equal(method, "Activate"))
+    toggle_popup(PLACE_TRAY, x, y, TRUE);
+  else if (g_str_equal(method, "SecondaryActivate"))
+    pin_clipboard();
+  else if (g_str_equal(method, "ContextMenu"))
+    open_settings(NULL);
   g_dbus_method_invocation_return_value(inv, NULL);
 }
 
@@ -1702,7 +3785,10 @@ static GVariant *sni_prop(GDBusConnection *c, const gchar *sender,
   if (!g_strcmp0(prop, "WindowId"))
     return g_variant_new_int32(0);
   if (!g_strcmp0(prop, "IconName"))
-    return g_variant_new_string(TRAY_ICON);
+    return g_variant_new_string(tray_icon_name());
+  if (!g_strcmp0(prop, "IconPixmap"))
+    return icon_pixmap ? g_variant_ref(icon_pixmap)
+                       : g_variant_new_array(G_VARIANT_TYPE("(iiay)"), NULL, 0);
   if (!g_strcmp0(prop, "IconThemePath"))
     return g_variant_new_string(icon_dir);
   if (!g_strcmp0(prop, "ItemIsMenu"))
@@ -1710,9 +3796,13 @@ static GVariant *sni_prop(GDBusConnection *c, const gchar *sender,
   if (!g_strcmp0(prop, "Menu"))
     return g_variant_new_object_path("/NO_DBUSMENU");
   if (!g_strcmp0(prop, "ToolTip"))
-    return g_variant_new("(s@a(iiay)ss)", TRAY_ICON,
-                         g_variant_new_array(G_VARIANT_TYPE("(iiay)"), NULL, 0),
-                         APP_NAME, "pinned registers · click to open");
+    return g_variant_new(
+        "(s@a(iiay)ss)", tray_icon_name(),
+        icon_pixmap ? g_variant_ref(icon_pixmap)
+                    : g_variant_new_array(G_VARIANT_TYPE("(iiay)"), NULL, 0),
+        APP_NAME,
+        "click: open · middle click: pin the clipboard · right click: "
+        "settings");
   return NULL;
 }
 
@@ -1733,6 +3823,7 @@ static void watcher_appeared(GDBusConnection *c, const gchar *name,
 
 static void sni_start(GDBusConnection *c) {
   icon_dir = g_build_filename(g_get_user_data_dir(), "icons", NULL);
+  tray_icon_load();
   GDBusNodeInfo *info = g_dbus_node_info_new_for_xml(sni_xml, NULL);
   g_dbus_connection_register_object(c, "/StatusNotifierItem",
                                     info->interfaces[0], &sni_vtable, NULL,
@@ -1747,28 +3838,911 @@ static void sni_start(GDBusConnection *c) {
                                  watcher_appeared, NULL, NULL, NULL);
 }
 
+/* ---- Start at login (~/.config/autostart/velloreg.desktop) ---- */
+static char *autostart_path(void) {
+  return g_build_filename(g_get_user_config_dir(), "autostart",
+                          APP_NAME ".desktop", NULL);
+}
+
+static gboolean autostart_enabled(void) {
+  char *p = autostart_path();
+  GKeyFile *kf = g_key_file_new();
+  gboolean on = g_key_file_load_from_file(kf, p, G_KEY_FILE_NONE, NULL) &&
+                !g_key_file_get_boolean(kf, "Desktop Entry", "Hidden", NULL);
+  g_key_file_free(kf);
+  g_free(p);
+  return on;
+}
+
+static gboolean autostart_set(gboolean on, char **why) {
+  char *p = autostart_path();
+  gboolean ok = TRUE;
+  if (!on) {
+    if (g_unlink(p) != 0 && errno != ENOENT) {
+      *why = g_strdup_printf("could not remove %s", p);
+      ok = FALSE;
+    }
+    g_free(p);
+    return ok;
+  }
+  char *exe = g_find_program_in_path(APP_NAME);
+  if (!exe)
+    exe = g_file_read_link("/proc/self/exe", NULL);
+  GString *q = g_string_new("\""); /* desktop-entry quoting */
+  for (const char *s = exe ? exe : APP_NAME; *s; s++) {
+    if (strchr("\"`$\\", *s))
+      g_string_append_c(q, '\\');
+    g_string_append_c(q, *s);
+  }
+  g_string_append_c(q, '"');
+  char *text = g_strdup_printf("[Desktop Entry]\n"
+                               "Type=Application\n"
+                               "Name=velloreg\n"
+                               "Comment=Pinned clipboard registers next to "
+                               "Klipper\n"
+                               "Exec=%s\n"
+                               "Icon=velloreg\n"
+                               "Terminal=false\n"
+                               "NoDisplay=true\n"
+                               "X-KDE-autostart-phase=2\n",
+                               q->str);
+  char *dir = g_path_get_dirname(p);
+  g_mkdir_with_parents(dir, 0700);
+  GError *e = NULL;
+  ok = g_file_set_contents_full(p, text, -1, G_FILE_SET_CONTENTS_CONSISTENT,
+                                0644, &e);
+  if (!ok) {
+    *why = g_strdup_printf("could not write %s: %s", p, e->message);
+    g_error_free(e);
+  }
+  g_free(dir);
+  g_free(text);
+  g_string_free(q, TRUE);
+  g_free(exe);
+  g_free(p);
+  return ok;
+}
+
+/* ---- Applying settings ---- */
+static guint cfg_save_timer;
+
+static gboolean cfg_save_due(gpointer d) {
+  (void)d;
+  cfg_save_timer = 0;
+  config_save();
+  return G_SOURCE_REMOVE;
+}
+
+static void apply_config(void) {
+  load_css();
+  gtk_widget_set_size_request(frame, cfg.width, cfg.height);
+  update_brand();
+  update_secret_label();
+  tray_icon_update();
+  if (popup_visible()) {
+    clipbar_refresh();
+    blur_soon();
+  }
+}
+
+/* A setting changed in the window: apply now, save shortly. */
+static void config_changed(void) {
+  apply_config();
+  if (cfg_save_timer)
+    g_source_remove(cfg_save_timer);
+  cfg_save_timer = g_timeout_add(400, cfg_save_due, NULL);
+}
+
+/* The file was edited by hand: take it in, as if set in the window. */
+static guint cfg_timer;
+static GFileMonitor *cfg_mon;
+
+static gboolean cfg_reload_due(gpointer d) {
+  (void)d;
+  cfg_timer = 0;
+  gchar *data = NULL;
+  if (!g_file_get_contents(cfg_path, &data, NULL, NULL))
+    return G_SOURCE_REMOVE; /* removed, or mid-save: keep what we have */
+  gboolean same = !g_strcmp0(data, cfg_last);
+  g_free(data);
+  if (same)
+    return G_SOURCE_REMOVE; /* our own save */
+  config_load();
+  /* Only a clean file that names a store moves to it: a typo elsewhere (or a
+   * missing key) must never send the registers back to the default path. */
+  char *want = cfg_store_given && !cfg_problem ? expand_path(cfg.store) : NULL;
+  if (want && g_strcmp0(want, store_path) != 0) {
+    char *msg = NULL;
+    if (!switch_store(cfg.store, &msg))
+      g_warning("velloreg: store: %s", msg);
+    g_free(msg);
+  }
+  g_free(want);
+  g_free(cfg.store); /* always reflects the file actually in use */
+  cfg.store = g_strdup(store_shown);
+  apply_config();
+  settings_sync();
+  return G_SOURCE_REMOVE;
+}
+
+static void on_cfg_changed(GFileMonitor *m, GFile *f, GFile *o,
+                           GFileMonitorEvent ev, gpointer d) {
+  (void)m;
+  (void)f;
+  (void)o;
+  (void)ev;
+  (void)d;
+  if (cfg_timer)
+    g_source_remove(cfg_timer);
+  cfg_timer = g_timeout_add(RELOAD_DEBOUNCE_MS, cfg_reload_due, NULL);
+}
+
+static void config_watch(void) {
+  GFile *f = g_file_new_for_path(cfg_path);
+  cfg_mon = g_file_monitor_file(f, G_FILE_MONITOR_WATCH_MOVES, NULL, NULL);
+  if (cfg_mon)
+    g_signal_connect(cfg_mon, "changed", G_CALLBACK(on_cfg_changed), NULL);
+  g_object_unref(f);
+}
+
+/* ---- Settings window ---- */
+static GtkWidget *set_win, *set_stack;
+static gboolean set_syncing; /* filling widgets from cfg: not a user change */
+static GtkWidget *s_autostart, *s_icon, *s_icon_row, *s_icon_entry, *s_accent,
+    *s_store, *s_store_msg, *s_store_info, *s_sc_msg, *s_cfg_msg;
+
+typedef enum { BIND_BOOL, BIND_INT } BindType;
+typedef struct {
+  GtkWidget *w;
+  void *val;
+  BindType type;
+} Bind;
+static GArray *binds; /* Bind */
+
+static void on_bind_bool(GObject *o, GParamSpec *ps, gpointer d) {
+  (void)ps;
+  if (set_syncing)
+    return;
+  *(gboolean *)d = gtk_switch_get_active(GTK_SWITCH(o));
+  config_changed();
+}
+
+static void on_bind_int(GtkWidget *w, gpointer d) {
+  if (set_syncing)
+    return;
+  double v = GTK_IS_SPIN_BUTTON(w)
+                 ? gtk_spin_button_get_value(GTK_SPIN_BUTTON(w))
+                 : gtk_range_get_value(GTK_RANGE(w));
+  *(int *)d = (int)lround(v);
+  config_changed();
+}
+
+static GtkWidget *bool_switch(gboolean *val) {
+  GtkWidget *s = gtk_switch_new();
+  gtk_widget_set_valign(s, GTK_ALIGN_CENTER);
+  g_signal_connect(s, "notify::active", G_CALLBACK(on_bind_bool), val);
+  Bind b = {s, val, BIND_BOOL};
+  g_array_append_val(binds, b);
+  return s;
+}
+
+static GtkWidget *int_spin(int *val) {
+  const IntOpt *o = NULL;
+  for (size_t i = 0; i < G_N_ELEMENTS(int_opts); i++)
+    if (int_opts[i].val == val)
+      o = &int_opts[i];
+  GtkWidget *s = gtk_spin_button_new_with_range(o->min, o->max, 1);
+  gtk_widget_set_valign(s, GTK_ALIGN_CENTER);
+  g_signal_connect(s, "value-changed", G_CALLBACK(on_bind_int), val);
+  Bind b = {s, val, BIND_INT};
+  g_array_append_val(binds, b);
+  return s;
+}
+
+static GtkWidget *settings_page(const char *name, const char *title) {
+  GtkWidget *sw = gtk_scrolled_window_new(NULL, NULL);
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw), GTK_POLICY_NEVER,
+                                 GTK_POLICY_AUTOMATIC);
+  GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_style_context_add_class(gtk_widget_get_style_context(box), "vr-page");
+  g_object_set(box, "margin-start", 18, "margin-end", 18, "margin-bottom", 18,
+               "margin-top", 4, NULL);
+  gtk_container_add(GTK_CONTAINER(sw), box);
+  gtk_stack_add_titled(GTK_STACK(set_stack), sw, name, title);
+  return box;
+}
+
+static void settings_heading(GtkWidget *page, const char *text) {
+  GtkWidget *l = gtk_label_new(text);
+  gtk_label_set_xalign(GTK_LABEL(l), 0);
+  gtk_style_context_add_class(gtk_widget_get_style_context(l), "heading");
+  gtk_box_pack_start(GTK_BOX(page), l, FALSE, FALSE, 0);
+}
+
+static GtkWidget *wrap_label(const char *text, const char *cls) {
+  GtkWidget *l = gtk_label_new(text);
+  gtk_label_set_xalign(GTK_LABEL(l), 0);
+  gtk_label_set_line_wrap(GTK_LABEL(l), TRUE);
+  gtk_label_set_max_width_chars(GTK_LABEL(l), 46);
+  if (cls)
+    gtk_style_context_add_class(gtk_widget_get_style_context(l), cls);
+  return l;
+}
+
+static GtkWidget *settings_row(GtkWidget *page, const char *title,
+                               const char *hint, GtkWidget *control) {
+  GtkWidget *row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 14);
+  gtk_style_context_add_class(gtk_widget_get_style_context(row), "vr-row");
+  GtkWidget *v = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
+  gtk_widget_set_valign(v, GTK_ALIGN_CENTER);
+  gtk_box_pack_start(GTK_BOX(v), wrap_label(title, "title"), FALSE, FALSE, 0);
+  if (hint)
+    gtk_box_pack_start(GTK_BOX(v), wrap_label(hint, "hint"), FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(row), v, TRUE, TRUE, 0);
+  if (control) {
+    gtk_widget_set_valign(control, GTK_ALIGN_CENTER);
+    gtk_box_pack_end(GTK_BOX(row), control, FALSE, FALSE, 0);
+  }
+  gtk_box_pack_start(GTK_BOX(page), row, FALSE, FALSE, 0);
+  return row;
+}
+
+static void set_message(GtkWidget *l, const char *msg, gboolean ok) {
+  if (!l)
+    return;
+  GtkStyleContext *sc = gtk_widget_get_style_context(l);
+  gtk_style_context_remove_class(sc, ok ? "vr-error" : "vr-ok");
+  gtk_style_context_add_class(sc, ok ? "vr-ok" : "vr-error");
+  gtk_label_set_text(GTK_LABEL(l), msg ? msg : "");
+}
+
+static void store_info_update(void) {
+  if (!s_store_info)
+    return;
+  struct stat sb;
+  char *s;
+  if (stat_store(&sb)) {
+    char *sz = size_text((gsize)sb.st_size);
+    s = g_strdup_printf("%u registers · %s · mode %03o%s", items->len, sz,
+                        (unsigned)(sb.st_mode & 0777),
+                        store_broken ? " · has a problem" : "");
+    g_free(sz);
+  } else {
+    s = g_strdup("the file does not exist yet");
+  }
+  gtk_label_set_text(GTK_LABEL(s_store_info), s);
+  g_free(s);
+}
+
+static const struct {
+  const char *id, *name;
+} tray_icons[] = {
+    {"velloreg-tray", "monochrome (follows the panel)"},
+    {"velloreg-tray-purple", "purple"},
+    {"velloreg-tray-dark", "dark (for light panels)"},
+    {"velloreg", "logo"},
+    {"custom", "custom…"},
+};
+
+static void settings_sync(void) {
+  if (!set_win)
+    return;
+  set_syncing = TRUE;
+  for (guint i = 0; i < binds->len; i++) {
+    Bind *b = &g_array_index(binds, Bind, i);
+    if (b->type == BIND_BOOL)
+      gtk_switch_set_active(GTK_SWITCH(b->w), *(gboolean *)b->val);
+    else if (GTK_IS_SPIN_BUTTON(b->w))
+      gtk_spin_button_set_value(GTK_SPIN_BUTTON(b->w), *(int *)b->val);
+    else
+      gtk_range_set_value(GTK_RANGE(b->w), *(int *)b->val);
+  }
+  gtk_switch_set_active(GTK_SWITCH(s_autostart), autostart_enabled());
+  gboolean builtin = FALSE;
+  for (size_t i = 0; i + 1 < G_N_ELEMENTS(tray_icons); i++)
+    if (g_str_equal(cfg.tray_icon, tray_icons[i].id))
+      builtin = TRUE;
+  gtk_combo_box_set_active_id(GTK_COMBO_BOX(s_icon),
+                              builtin ? cfg.tray_icon : "custom");
+  gtk_entry_set_text(GTK_ENTRY(s_icon_entry), builtin ? "" : cfg.tray_icon);
+  gtk_widget_set_visible(s_icon_row, !builtin);
+  GdkRGBA c;
+  if (gdk_rgba_parse(&c, cfg.accent))
+    gtk_color_chooser_set_rgba(GTK_COLOR_CHOOSER(s_accent), &c);
+  gtk_entry_set_text(GTK_ENTRY(s_store), store_shown);
+  store_info_update();
+  shortcut_labels();
+  if (cfg_problem) {
+    char *m = g_strdup_printf("the settings file %s", cfg_problem);
+    set_message(s_cfg_msg, m, FALSE);
+    g_free(m);
+  } else {
+    set_message(s_cfg_msg, NULL, TRUE);
+  }
+  set_syncing = FALSE;
+}
+
+static void on_autostart(GObject *o, GParamSpec *ps, gpointer d) {
+  (void)ps;
+  (void)d;
+  if (set_syncing)
+    return;
+  char *why = NULL;
+  if (!autostart_set(gtk_switch_get_active(GTK_SWITCH(o)), &why)) {
+    set_message(s_cfg_msg, why, FALSE);
+    g_free(why);
+  }
+}
+
+static void apply_custom_icon(void) {
+  const char *t = gtk_entry_get_text(GTK_ENTRY(s_icon_entry));
+  char *v = g_strstrip(g_strdup(t));
+  if (v[0] && strlen(v) < 4096) {
+    g_free(cfg.tray_icon);
+    cfg.tray_icon = v;
+    config_changed();
+  } else {
+    g_free(v);
+  }
+}
+
+static void on_icon_combo(GtkComboBox *cb, gpointer d) {
+  (void)d;
+  if (set_syncing)
+    return;
+  const char *id = gtk_combo_box_get_active_id(cb);
+  gboolean custom = !g_strcmp0(id, "custom");
+  gtk_widget_set_visible(s_icon_row, custom);
+  if (custom) {
+    apply_custom_icon();
+    return;
+  }
+  g_free(cfg.tray_icon);
+  cfg.tray_icon = g_strdup(id);
+  config_changed();
+}
+
+static void on_icon_entry(GtkEntry *e, gpointer d) {
+  (void)e;
+  (void)d;
+  apply_custom_icon();
+}
+
+static gboolean on_icon_entry_focus(GtkWidget *w, GdkEvent *e, gpointer d) {
+  (void)w;
+  (void)e;
+  (void)d;
+  apply_custom_icon();
+  return FALSE;
+}
+
+static char *choose_file(const char *title, GtkFileChooserAction act,
+                         const char *start, gboolean images) {
+  GtkWidget *dlg = gtk_file_chooser_dialog_new(
+      title, GTK_WINDOW(set_win), act, "cancel", GTK_RESPONSE_CANCEL,
+      act == GTK_FILE_CHOOSER_ACTION_SAVE ? "use" : "open", GTK_RESPONSE_ACCEPT,
+      NULL);
+  gtk_file_chooser_set_show_hidden(GTK_FILE_CHOOSER(dlg), TRUE);
+  if (start) {
+    char *dir = g_path_get_dirname(start);
+    gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dlg), dir);
+    if (act == GTK_FILE_CHOOSER_ACTION_SAVE) {
+      char *base = g_path_get_basename(start);
+      gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dlg), base);
+      g_free(base);
+    }
+    g_free(dir);
+  }
+  if (images) {
+    GtkFileFilter *f = gtk_file_filter_new();
+    gtk_file_filter_set_name(f, "images");
+    gtk_file_filter_add_pixbuf_formats(f);
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dlg), f);
+  }
+  char *out = NULL;
+  if (gtk_dialog_run(GTK_DIALOG(dlg)) == GTK_RESPONSE_ACCEPT)
+    out = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dlg));
+  gtk_widget_destroy(dlg);
+  return out;
+}
+
+static void on_icon_browse(GtkButton *b, gpointer d) {
+  (void)b;
+  (void)d;
+  char *p = choose_file("tray icon", GTK_FILE_CHOOSER_ACTION_OPEN, NULL, TRUE);
+  if (!p)
+    return;
+  char *t = tilde(p);
+  gtk_entry_set_text(GTK_ENTRY(s_icon_entry), t);
+  g_free(t);
+  g_free(p);
+  apply_custom_icon();
+}
+
+static void on_accent(GtkColorButton *b, gpointer d) {
+  (void)d;
+  if (set_syncing)
+    return;
+  GdkRGBA c;
+  gtk_color_chooser_get_rgba(GTK_COLOR_CHOOSER(b), &c);
+  g_free(cfg.accent);
+  cfg.accent =
+      g_strdup_printf("#%02x%02x%02x", (int)lround(c.red * 255),
+                      (int)lround(c.green * 255), (int)lround(c.blue * 255));
+  config_changed();
+}
+
+static void on_reset_look(GtkButton *b, gpointer d) {
+  (void)b;
+  (void)d;
+  for (size_t i = 0; i < G_N_ELEMENTS(int_opts); i++)
+    if (int_opts[i].val == &cfg.opacity || int_opts[i].val == &cfg.radius ||
+        int_opts[i].val == &cfg.width || int_opts[i].val == &cfg.height ||
+        int_opts[i].val == &cfg.gap)
+      *int_opts[i].val = int_opts[i].def;
+  for (size_t i = 0; i < G_N_ELEMENTS(str_opts); i++)
+    if (str_opts[i].val == &cfg.accent || str_opts[i].val == &cfg.tray_icon) {
+      g_free(*str_opts[i].val);
+      *str_opts[i].val = g_strdup(str_opts[i].def);
+    }
+  cfg.blur = TRUE;
+  config_changed();
+  settings_sync();
+}
+
+static void on_store_apply(GtkWidget *w, gpointer d) {
+  (void)w;
+  (void)d;
+  char *msg = NULL;
+  gboolean ok = switch_store(gtk_entry_get_text(GTK_ENTRY(s_store)), &msg);
+  set_message(s_store_msg, msg, ok);
+  g_free(msg);
+  if (ok)
+    gtk_entry_set_text(GTK_ENTRY(s_store), store_shown);
+  store_info_update();
+}
+
+static void on_store_browse(GtkButton *b, gpointer d) {
+  (void)b;
+  (void)d;
+  char *p = choose_file("registers file", GTK_FILE_CHOOSER_ACTION_SAVE,
+                        store_path, FALSE);
+  if (!p)
+    return;
+  char *t = tilde(p);
+  gtk_entry_set_text(GTK_ENTRY(s_store), t);
+  g_free(t);
+  g_free(p);
+}
+
+static void open_uri_of(const char *path) {
+  char *uri = g_filename_to_uri(path, NULL, NULL);
+  if (uri)
+    g_app_info_launch_default_for_uri(uri, NULL, NULL);
+  g_free(uri);
+}
+
+static void on_open_store_dir(GtkButton *b, gpointer d) {
+  (void)b;
+  (void)d;
+  char *dir = g_path_get_dirname(store_path);
+  open_uri_of(dir);
+  g_free(dir);
+}
+
+static void on_open_cfg_dir(GtkButton *b, gpointer d) {
+  (void)b;
+  (void)d;
+  if (!g_file_test(cfg_path, G_FILE_TEST_EXISTS))
+    config_save();
+  char *dir = g_path_get_dirname(cfg_path);
+  open_uri_of(dir);
+  g_free(dir);
+}
+
+static void record_stop(const char *msg, gboolean ok) {
+  if (recording >= 0)
+    block_shortcuts(FALSE);
+  recording = -1;
+  shortcut_labels();
+  if (s_sc_msg)
+    set_message(s_sc_msg, msg, ok);
+}
+
+static void record_start(int a) {
+  if (!kga_ok) {
+    set_message(s_sc_msg, "KDE's global shortcut service is not available",
+                FALSE);
+    return;
+  }
+  if (recording >= 0)
+    record_stop(NULL, TRUE);
+  recording = a;
+  block_shortcuts(TRUE); /* so the current keys reach us, not KWin */
+  shortcut_labels();
+  set_message(s_sc_msg,
+              "press the new shortcut · Esc cancels · Backspace clears", TRUE);
+}
+
+/* One key press while recording. base = the key without Shift applied. */
+static void record_key(guint base, guint kv, GdkModifierType st) {
+  if ((kv >= GDK_KEY_Shift_L && kv <= GDK_KEY_Hyper_R) ||
+      kv == GDK_KEY_ISO_Level3_Shift)
+    return; /* a modifier alone: wait for the real key */
+  int mods = 0;
+  if (st & GDK_SHIFT_MASK)
+    mods |= QT_SHIFT;
+  if (st & GDK_CONTROL_MASK)
+    mods |= QT_CTRL;
+  if (st & GDK_MOD1_MASK)
+    mods |= QT_ALT;
+  if (st & (GDK_SUPER_MASK | GDK_MOD4_MASK))
+    mods |= QT_META;
+  int a = recording;
+  if (!mods && kv == GDK_KEY_Escape) {
+    record_stop("unchanged", TRUE);
+    return;
+  }
+  char *why = NULL;
+  if (!mods && (kv == GDK_KEY_BackSpace || kv == GDK_KEY_Delete)) {
+    gboolean ok = shortcut_set(a, 0, &why);
+    record_stop(ok ? "shortcut cleared" : why, ok);
+    g_free(why);
+    return;
+  }
+  int key = qt_key(base);
+  gboolean fkey = key >= QT_F1 && key < QT_F1 + 35;
+  if (!key) {
+    set_message(s_sc_msg, "that key cannot be used; try another", FALSE);
+    return;
+  }
+  if (!(mods & (QT_CTRL | QT_ALT | QT_META)) && !fkey) {
+    set_message(s_sc_msg, "add Meta, Ctrl or Alt to that key", FALSE);
+    return;
+  }
+  gboolean ok = shortcut_set(a, key | mods, &why);
+  char *t = shortcut_text(key | mods);
+  char *msg = ok ? g_strdup_printf("%s saved", t) : g_strdup(why);
+  record_stop(msg, ok);
+  g_free(msg);
+  g_free(t);
+  g_free(why);
+}
+
+static gboolean on_set_key(GtkWidget *w, GdkEventKey *ev, gpointer d) {
+  (void)w;
+  (void)d;
+  if (recording < 0)
+    return FALSE;
+  guint base = ev->keyval;
+  gdk_keymap_translate_keyboard_state(
+      gdk_keymap_get_for_display(gdk_display_get_default()),
+      ev->hardware_keycode, 0, ev->group, &base, NULL, NULL, NULL);
+  record_key(base, ev->keyval, ev->state);
+  return TRUE;
+}
+
+static gboolean on_set_focus_out(GtkWidget *w, GdkEvent *e, gpointer d) {
+  (void)w;
+  (void)e;
+  (void)d;
+  if (recording >= 0)
+    record_stop("unchanged", TRUE); /* never leave shortcuts blocked */
+  return FALSE;
+}
+
+static gboolean on_set_delete(GtkWidget *w, GdkEvent *e, gpointer d) {
+  (void)e;
+  (void)d;
+  if (recording >= 0)
+    record_stop(NULL, TRUE);
+  if (cfg_save_timer) { /* flush pending changes now */
+    g_source_remove(cfg_save_timer);
+    cfg_save_due(NULL);
+  }
+  gtk_widget_hide(w);
+  return TRUE;
+}
+
+static void on_record(GtkButton *b, gpointer d) {
+  (void)b;
+  record_start(GPOINTER_TO_INT(d));
+}
+
+static void on_clear_shortcut(GtkButton *b, gpointer d) {
+  (void)b;
+  char *why = NULL;
+  gboolean ok = shortcut_set(GPOINTER_TO_INT(d), 0, &why);
+  shortcut_labels();
+  set_message(s_sc_msg, ok ? "shortcut cleared" : why, ok);
+  g_free(why);
+}
+
+static void on_kde_shortcuts(GtkButton *b, gpointer d) {
+  (void)b;
+  (void)d;
+  const char *argv[] = {"systemsettings", "kcm_keys", NULL};
+  g_spawn_async(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL,
+                NULL, NULL);
+}
+
+static GtkWidget *button(const char *label, GCallback cb, gpointer d) {
+  GtkWidget *b = gtk_button_new_with_label(label);
+  gtk_widget_set_valign(b, GTK_ALIGN_CENTER);
+  g_signal_connect(b, "clicked", cb, d);
+  return b;
+}
+
+static GtkWidget *hbox(int spacing) {
+  return gtk_box_new(GTK_ORIENTATION_HORIZONTAL, spacing);
+}
+
+static void build_settings(void) {
+  binds = g_array_new(FALSE, FALSE, sizeof(Bind));
+  set_win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+  gtk_window_set_application(GTK_WINDOW(set_win), app);
+  gtk_window_set_title(GTK_WINDOW(set_win), "velloreg settings");
+  gtk_window_set_icon_name(GTK_WINDOW(set_win), APP_NAME);
+  gtk_window_set_default_size(GTK_WINDOW(set_win), 620, 640);
+  gtk_style_context_add_class(gtk_widget_get_style_context(set_win),
+                              "vr-settings");
+
+  set_stack = gtk_stack_new();
+  gtk_stack_set_transition_type(GTK_STACK(set_stack),
+                                GTK_STACK_TRANSITION_TYPE_CROSSFADE);
+  GtkWidget *hb = gtk_header_bar_new();
+  gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(hb), TRUE);
+  GtkWidget *sw = gtk_stack_switcher_new();
+  gtk_stack_switcher_set_stack(GTK_STACK_SWITCHER(sw), GTK_STACK(set_stack));
+  gtk_header_bar_set_custom_title(GTK_HEADER_BAR(hb), sw);
+  gtk_window_set_titlebar(GTK_WINDOW(set_win), hb);
+
+  GtkWidget *outer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_box_pack_start(GTK_BOX(outer), set_stack, TRUE, TRUE, 0);
+  s_cfg_msg = wrap_label("", NULL);
+  g_object_set(s_cfg_msg, "margin", 8, NULL);
+  gtk_box_pack_end(GTK_BOX(outer), s_cfg_msg, FALSE, FALSE, 0);
+  gtk_container_add(GTK_CONTAINER(set_win), outer);
+
+  /* general */
+  GtkWidget *p = settings_page("general", "general");
+  settings_heading(p, "// behaviour");
+  s_autostart = gtk_switch_new();
+  g_signal_connect(s_autostart, "notify::active", G_CALLBACK(on_autostart),
+                   NULL);
+  settings_row(p, "start at login", "adds velloreg to Plasma's autostart",
+               s_autostart);
+  settings_row(p, "close after copying",
+               "off: the popup stays open so you can copy several registers",
+               bool_switch(&cfg.hide_after_copy));
+  settings_row(p, "ask before deleting",
+               "the delete button needs a second click within 3 s",
+               bool_switch(&cfg.confirm_delete));
+  settings_heading(p, "// clipboard");
+  settings_row(p, "show the clipboard at the top",
+               "one click pins what you copied last (Ctrl+P in the popup, "
+               "middle click on the tray icon, or a shortcut)",
+               bool_switch(&cfg.show_clipboard));
+  settings_row(p, "notify when pinning in the background",
+               "a short notification when the tray icon or a shortcut pins",
+               bool_switch(&cfg.notify_pin));
+  settings_row(p, "clear secrets from the clipboard after (seconds)",
+               "secret registers are copied with Klipper's password hint and "
+               "removed again after this time",
+               int_spin(&cfg.secret_secs));
+  settings_row(p, "largest item to pin (MiB)",
+               "images, file lists and text bigger than this are not read "
+               "from the clipboard",
+               int_spin(&cfg.max_item_mib));
+
+  /* look */
+  p = settings_page("look", "look");
+  settings_heading(p, "// tray");
+  s_icon = gtk_combo_box_text_new();
+  for (size_t i = 0; i < G_N_ELEMENTS(tray_icons); i++)
+    gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(s_icon), tray_icons[i].id,
+                              tray_icons[i].name);
+  g_signal_connect(s_icon, "changed", G_CALLBACK(on_icon_combo), NULL);
+  settings_row(p, "tray icon", NULL, s_icon);
+  GtkWidget *ib = hbox(6);
+  s_icon_entry = gtk_entry_new();
+  gtk_entry_set_placeholder_text(GTK_ENTRY(s_icon_entry),
+                                 "icon name or ~/path/icon.svg");
+  gtk_entry_set_width_chars(GTK_ENTRY(s_icon_entry), 26);
+  g_signal_connect(s_icon_entry, "activate", G_CALLBACK(on_icon_entry), NULL);
+  g_signal_connect(s_icon_entry, "focus-out-event",
+                   G_CALLBACK(on_icon_entry_focus), NULL);
+  gtk_box_pack_start(GTK_BOX(ib), s_icon_entry, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(ib),
+                     button("browse…", G_CALLBACK(on_icon_browse), NULL), FALSE,
+                     FALSE, 0);
+  s_icon_row = settings_row(p, "custom icon",
+                            "any icon theme name, or an SVG/PNG file", ib);
+  gtk_widget_show_all(s_icon_row);
+  gtk_widget_set_no_show_all(s_icon_row, TRUE);
+  settings_heading(p, "// popup");
+  s_accent = gtk_color_button_new();
+  gtk_color_chooser_set_use_alpha(GTK_COLOR_CHOOSER(s_accent), FALSE);
+  g_signal_connect(s_accent, "color-set", G_CALLBACK(on_accent), NULL);
+  settings_row(p, "accent color", "Dracula purple by default", s_accent);
+  GtkWidget *op =
+      gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 20, 100, 1);
+  gtk_scale_set_digits(GTK_SCALE(op), 0);
+  gtk_scale_set_value_pos(GTK_SCALE(op), GTK_POS_RIGHT);
+  gtk_widget_set_size_request(op, 180, -1);
+  g_signal_connect(op, "value-changed", G_CALLBACK(on_bind_int), &cfg.opacity);
+  Bind ob = {op, &cfg.opacity, BIND_INT};
+  g_array_append_val(binds, ob);
+  settings_row(p, "background opacity (%)", "lower shows more of the blur", op);
+  settings_row(p, "blur behind the popup", "needs KWin's Blur desktop effect",
+               bool_switch(&cfg.blur));
+  settings_row(p, "corner radius", NULL, int_spin(&cfg.radius));
+  settings_row(p, "width", NULL, int_spin(&cfg.width));
+  settings_row(p, "height", NULL, int_spin(&cfg.height));
+  settings_row(p, "distance from the panel", NULL, int_spin(&cfg.gap));
+  settings_row(p, "reset the look", "back to the Dracula defaults",
+               button("reset", G_CALLBACK(on_reset_look), NULL));
+
+  /* shortcuts */
+  p = settings_page("shortcuts", "shortcuts");
+  settings_heading(p, "// global shortcuts");
+  static const char *const hints[N_ACTIONS] = {
+      "opens (or closes) the popup next to the tray icon",
+      "opens (or closes) the popup where the mouse is",
+      "pins what is on the clipboard now, without opening anything"};
+  for (int a = 0; a < N_ACTIONS; a++) {
+    GtkWidget *b = hbox(4);
+    actions[a].btn = gtk_button_new_with_label("");
+    gtk_style_context_add_class(gtk_widget_get_style_context(actions[a].btn),
+                                "key");
+    g_signal_connect(actions[a].btn, "clicked", G_CALLBACK(on_record),
+                     GINT_TO_POINTER(a));
+    gtk_box_pack_start(GTK_BOX(b), actions[a].btn, FALSE, FALSE, 0);
+    GtkWidget *clr = gtk_button_new_from_icon_name("edit-clear-symbolic",
+                                                   GTK_ICON_SIZE_BUTTON);
+    gtk_widget_set_tooltip_text(clr, "clear");
+    g_signal_connect(clr, "clicked", G_CALLBACK(on_clear_shortcut),
+                     GINT_TO_POINTER(a));
+    gtk_box_pack_start(GTK_BOX(b), clr, FALSE, FALSE, 0);
+    settings_row(p,
+                 a == ACT_PIN    ? "pin the clipboard"
+                 : a == ACT_TRAY ? "open next to the tray"
+                                 : "open at the mouse pointer",
+                 hints[a], b);
+  }
+  s_sc_msg = wrap_label(kga_ok ? "click a shortcut to change it"
+                               : "KDE's global shortcut service is not "
+                                 "available",
+                        kga_ok ? "hint" : "vr-error");
+  g_object_set(s_sc_msg, "margin-top", 10, NULL);
+  gtk_box_pack_start(GTK_BOX(p), s_sc_msg, FALSE, FALSE, 0);
+  settings_heading(p, "// also in");
+  settings_row(p, "System Settings › Keyboard › Shortcuts",
+               "velloreg's shortcuts are regular KDE shortcuts",
+               button("open", G_CALLBACK(on_kde_shortcuts), NULL));
+  settings_heading(p, "// in the popup");
+  settings_row(p, "Enter · Esc · ↓ · Ctrl+P · Ctrl+,",
+               "copy the first match · close · go to the list · pin the "
+               "clipboard · settings",
+               NULL);
+
+  /* storage */
+  p = settings_page("storage", "storage");
+  settings_heading(p, "// registers file");
+  GtkWidget *sb = hbox(6);
+  s_store = gtk_entry_new();
+  gtk_entry_set_width_chars(GTK_ENTRY(s_store), 24);
+  gtk_style_context_add_class(gtk_widget_get_style_context(s_store), "mono");
+  g_signal_connect(s_store, "activate", G_CALLBACK(on_store_apply), NULL);
+  gtk_box_pack_start(GTK_BOX(sb), s_store, FALSE, FALSE, 0);
+  gtk_box_pack_start(GTK_BOX(sb),
+                     button("browse…", G_CALLBACK(on_store_browse), NULL),
+                     FALSE, FALSE, 0);
+  GtkWidget *apply = button("apply", G_CALLBACK(on_store_apply), NULL);
+  gtk_style_context_add_class(gtk_widget_get_style_context(apply),
+                              "suggested-action");
+  gtk_box_pack_start(GTK_BOX(sb), apply, FALSE, FALSE, 0);
+  settings_row(p, "where registers are saved",
+               "a file that exists is used as it is; a new path receives your "
+               "registers (they are moved there). always mode 0600.",
+               NULL);
+  gtk_box_pack_start(GTK_BOX(p), sb, FALSE, FALSE, 6);
+  s_store_msg = wrap_label("", NULL);
+  gtk_box_pack_start(GTK_BOX(p), s_store_msg, FALSE, FALSE, 0);
+  s_store_info = wrap_label("", "hint");
+  gtk_box_pack_start(GTK_BOX(p), s_store_info, FALSE, FALSE, 4);
+  settings_row(p, "open the folder", NULL,
+               button("open", G_CALLBACK(on_open_store_dir), NULL));
+  settings_heading(p, "// settings file");
+  char *cp = tilde(cfg_path);
+  settings_row(p, cp,
+               "plain JSON, read again whenever it changes; edit it by hand "
+               "if you like",
+               button("open folder", G_CALLBACK(on_open_cfg_dir), NULL));
+  g_free(cp);
+
+  /* about */
+  p = settings_page("about", "about");
+  GtkWidget *wm = gtk_label_new(NULL);
+  gtk_style_context_add_class(gtk_widget_get_style_context(wm), "wordmark");
+  gtk_label_set_markup(GTK_LABEL(wm),
+                       "<span foreground='#bd93f9' weight='bold'>vello</span>"
+                       "<span foreground='#f8f8f2' weight='bold'>reg</span>"
+                       "<span foreground='#ff79c6'>_</span>");
+  g_object_set(wm, "margin-top", 24, NULL);
+  gtk_box_pack_start(GTK_BOX(p), wm, FALSE, FALSE, 0);
+  GtkWidget *tag = gtk_label_new("// pinned registers for your clipboard");
+  gtk_style_context_add_class(gtk_widget_get_style_context(tag), "hint");
+  gtk_style_context_add_class(gtk_widget_get_style_context(tag), "mono");
+  gtk_box_pack_start(GTK_BOX(p), tag, FALSE, FALSE, 4);
+  settings_heading(p, "// version");
+  gtk_box_pack_start(
+      GTK_BOX(p), wrap_label(APP_NAME " " APP_VERSION " · MIT license", "mono"),
+      FALSE, FALSE, 0);
+  settings_heading(p, "// command line");
+  gtk_box_pack_start(
+      GTK_BOX(p),
+      wrap_label("velloreg --toggle      popup next to the tray\n"
+                 "velloreg --pointer     popup at the mouse\n"
+                 "velloreg --pin         pin the clipboard\n"
+                 "velloreg --settings    this window\n"
+                 "velloreg --list        list registers\n"
+                 "velloreg --quit        quit",
+                 "mono"),
+      FALSE, FALSE, 0);
+
+  g_signal_connect(set_win, "key-press-event", G_CALLBACK(on_set_key), NULL);
+  g_signal_connect(set_win, "focus-out-event", G_CALLBACK(on_set_focus_out),
+                   NULL);
+  g_signal_connect(set_win, "delete-event", G_CALLBACK(on_set_delete), NULL);
+  gtk_widget_show_all(outer);
+  gtk_widget_show_all(hb);
+}
+
+static void open_settings(const char *page) {
+  if (!set_win)
+    build_settings();
+  settings_sync();
+  if (page && gtk_stack_get_child_by_name(GTK_STACK(set_stack), page))
+    gtk_stack_set_visible_child_name(GTK_STACK(set_stack), page);
+  gtk_window_present(GTK_WINDOW(set_win));
+}
+
 /* ---- Application ---- */
 static void print_items(GPtrArray *list, GApplicationCommandLine *cl) {
   for (guint i = 0; i < list->len; i++) {
     Item *it = list->pdata[i];
-    char *owned = NULL;
-    const char *name = it->label[0] ? it->label
-                       : it->secret ? "(unnamed)"
-                                    : first_line(it->text, &owned);
-    char *line = g_strdup_printf("r%u\t%s\t%s\n", i,
-                                 it->secret ? "secret" : "text", name);
+    char *title = NULL, *prev = NULL;
+    describe(it->kind, it->secret, it->label, it->text, it->png, it->w, it->h,
+             &title, &prev);
+    const char *kind = it->secret               ? "secret"
+                       : it->kind == KIND_IMAGE ? "image"
+                       : it->kind == KIND_FILES ? "files"
+                                                : "text";
+    char *line = g_strdup_printf("r%u\t%s\t%s\n", i, kind, title);
     if (cl)
       g_application_command_line_print(cl, "%s", line);
     else
       g_print("%s", line);
     g_free(line);
-    g_free(owned);
+    g_free(title);
+    g_free(prev);
   }
+}
+
+/* SIGTERM (logout, systemd, kill) runs the normal shutdown. */
+static gboolean on_signal(gpointer d) {
+  g_application_quit(G_APPLICATION(d));
+  return G_SOURCE_CONTINUE;
 }
 
 static void on_startup(GApplication *a, gpointer d) {
   (void)d;
   g_application_hold(a);
+  g_unix_signal_add(SIGTERM, on_signal, a);
+  g_unix_signal_add(SIGINT, on_signal, a);
+  g_unix_signal_add(SIGHUP, on_signal, a);
+  bus = g_application_get_dbus_connection(a);
 
   GdkDisplay *dpy = gdk_display_get_default();
   if (GDK_IS_WAYLAND_DISPLAY(dpy)) {
@@ -1779,21 +4753,35 @@ static void on_startup(GApplication *a, gpointer d) {
     dc_start(dpy);
   }
 
+  if (!g_file_test(cfg_path, G_FILE_TEST_EXISTS))
+    config_save(); /* every option, with its default, ready to edit */
   store_init();
   load_css();
   build_window();
   rebuild_list();
+  store_watch();
+  config_watch();
 
-  GFile *f = g_file_new_for_path(store_path);
-  GFileMonitor *mon =
-      g_file_monitor_file(f, G_FILE_MONITOR_WATCH_MOVES, NULL, NULL);
-  if (mon)
-    g_signal_connect(mon, "changed", G_CALLBACK(on_store_changed), NULL);
-  g_object_unref(f);
+  if (bus) {
+    sni_start(bus);
+    pointer_start();
+    shortcuts_start();
+  }
+}
 
-  GDBusConnection *c = g_application_get_dbus_connection(a);
-  if (c)
-    sni_start(c);
+static void on_shutdown(GApplication *a, gpointer d) {
+  (void)a;
+  (void)d;
+  if (cfg_save_timer) {
+    g_source_remove(cfg_save_timer);
+    cfg_save_due(NULL);
+  }
+  if (bus) {
+    shortcuts_stop();
+    if (pointer_js_path)
+      g_unlink(pointer_js_path);
+  }
+  clip_drop();
 }
 
 #ifdef VELLOREG_TEST
@@ -1822,13 +4810,15 @@ static GtkWidget *test_button(guint idx) {
 }
 
 static void test_step(const char *step) {
-  /* at:X  margin:N  search:TEXT  select:N  new:NAME:SECRET  save  delN */
-  char **a = g_strsplit(step, ":", 3);
+  /* at:X  margin:N  search:TEXT  select:N  new:NAME:SECRET  save  delN
+   * edit:N  pointer  place:X:Y  center  pin  settings[:PAGE]  store:PATH
+   * key:ACTION:KEYVAL:STATE  shortcut:ACTION:QTKEY */
+  char **a = g_strsplit(step, ":", 4);
   const char *cmd = a[0], *arg = a[0] ? a[1] : NULL;
   if (!g_strcmp0(cmd, "at") && arg) {
-    show_popup((int)g_ascii_strtoll(arg, NULL, 10), 20, TRUE);
+    show_popup(PLACE_TRAY, (int)g_ascii_strtoll(arg, NULL, 10), 20, TRUE);
   } else if (!g_strcmp0(cmd, "margin") && arg) {
-    popup_gap = (int)g_ascii_strtoll(arg, NULL, 10);
+    cfg.gap = (int)g_ascii_strtoll(arg, NULL, 10);
   } else if (!g_strcmp0(cmd, "search") && arg) {
     gtk_entry_set_text(GTK_ENTRY(search), arg);
     gtk_editable_set_position(GTK_EDITABLE(search), -1);
@@ -1844,8 +4834,45 @@ static void test_step(const char *step) {
     gtk_entry_set_text(GTK_ENTRY(ed_name), arg);
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(ed_secret), TRUE);
     gtk_entry_set_text(GTK_ENTRY(ed_pass), a[2] ? a[2] : "secret");
+  } else if (!g_strcmp0(cmd, "edit") && arg) {
+    open_editor((int)g_ascii_strtoll(arg, NULL, 10));
   } else if (!g_strcmp0(cmd, "save")) {
     on_save(NULL, NULL);
+  } else if (!g_strcmp0(cmd, "pointer")) {
+    toggle_at_pointer();
+  } else if (!g_strcmp0(cmd, "place") && arg && a[2]) {
+    show_popup(PLACE_POINTER, (int)g_ascii_strtoll(arg, NULL, 10),
+               (int)g_ascii_strtoll(a[2], NULL, 10), TRUE);
+  } else if (!g_strcmp0(cmd, "center")) {
+    show_popup(PLACE_CENTER, 0, 0, FALSE);
+  } else if (!g_strcmp0(cmd, "pin")) {
+    pin_clipboard();
+  } else if (!g_strcmp0(cmd, "settings")) {
+    open_settings(arg);
+  } else if (!g_strcmp0(cmd, "store") && arg) {
+    char *msg = NULL;
+    gboolean ok = switch_store(arg, &msg);
+    g_message("velloreg-test: store %s: %s", ok ? "ok" : "failed", msg);
+    g_free(msg);
+  } else if (!g_strcmp0(cmd, "key") && arg && a[2] && a[3]) {
+    record_start((int)g_ascii_strtoll(arg, NULL, 10));
+    guint kv = (guint)g_ascii_strtoull(a[2], NULL, 0);
+    record_key(kv, kv, (GdkModifierType)g_ascii_strtoull(a[3], NULL, 0));
+    g_message("velloreg-test: key: %s",
+              gtk_label_get_text(GTK_LABEL(s_sc_msg)));
+  } else if (!g_strcmp0(cmd, "shortcut") && arg && a[2]) {
+    char *why = NULL;
+    gboolean ok = shortcut_set((int)g_ascii_strtoll(arg, NULL, 10),
+                               (int)g_ascii_strtoll(a[2], NULL, 0), &why);
+    g_message("velloreg-test: shortcut %s %s", ok ? "ok" : "failed",
+              why ? why : "");
+    g_free(why);
+  } else if (!g_strcmp0(cmd, "autostart") && arg) {
+    char *why = NULL;
+    gboolean ok = autostart_set(g_str_equal(arg, "1"), &why);
+    g_message("velloreg-test: autostart %s enabled=%d %s", ok ? "ok" : "failed",
+              autostart_enabled(), why ? why : "");
+    g_free(why);
   } else if (cmd && g_str_has_prefix(cmd, "del")) {
     GtkWidget *b = test_button((guint)g_ascii_strtoull(cmd + 3, NULL, 10));
     on_delete(GTK_BUTTON(b), NULL);
@@ -1875,7 +4902,7 @@ static int on_cmdline(GApplication *a, GApplicationCommandLine *cl,
 #ifdef VELLOREG_TEST
   gint n = 0; /* 1-based: GApplication drops int options equal to 0 */
   if (g_variant_dict_lookup(o, "test-activate", "i", &n) && n >= 1) {
-    show_popup(0, 0, FALSE);
+    show_popup(PLACE_TRAY, 0, 0, FALSE);
     g_timeout_add(600, test_activate, GINT_TO_POINTER(n - 1));
     return 0;
   }
@@ -1885,8 +4912,14 @@ static int on_cmdline(GApplication *a, GApplicationCommandLine *cl,
     return 0;
   }
 #endif
-  if (g_variant_dict_contains(o, "toggle") || !first)
-    toggle_popup(0, 0, FALSE);
+  if (g_variant_dict_contains(o, "settings"))
+    open_settings(NULL);
+  else if (g_variant_dict_contains(o, "pin"))
+    pin_clipboard();
+  else if (g_variant_dict_contains(o, "pointer"))
+    toggle_at_pointer();
+  else if (g_variant_dict_contains(o, "toggle") || !first)
+    toggle_popup(PLACE_TRAY, 0, 0, FALSE);
   return 0;
 }
 
@@ -1941,12 +4974,31 @@ int main(int argc, char **argv) {
   prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
   signal(SIGPIPE, SIG_IGN); /* a paste target may close its pipe early */
   gdk_set_allowed_backends("wayland,x11");
-  store_path = g_build_filename(g_get_home_dir(), STORE_NAME, NULL);
+  cfg_path =
+      g_build_filename(g_get_user_config_dir(), APP_NAME, "config.json", NULL);
+  config_load();
+  char *sp = expand_path(cfg.store);
+  if (!sp) {
+    g_warning("velloreg: \"store\" in %s must be an absolute path or start "
+              "with ~/; using ~/%s",
+              cfg_path, STORE_NAME);
+    sp = g_build_filename(g_get_home_dir(), STORE_NAME, NULL);
+  }
+  set_store_path(sp);
+  g_free(cfg.store);
+  cfg.store = g_strdup(store_shown);
   items = new_items();
 
   app = gtk_application_new(APP_ID, G_APPLICATION_HANDLES_COMMAND_LINE);
   const GOptionEntry opts[] = {
-      {"toggle", 't', 0, G_OPTION_ARG_NONE, NULL, "Toggle the popup", NULL},
+      {"toggle", 't', 0, G_OPTION_ARG_NONE, NULL,
+       "Toggle the popup next to the tray", NULL},
+      {"pointer", 'p', 0, G_OPTION_ARG_NONE, NULL,
+       "Toggle the popup at the mouse pointer", NULL},
+      {"pin", 0, 0, G_OPTION_ARG_NONE, NULL,
+       "Pin what is on the clipboard as a new register", NULL},
+      {"settings", 's', 0, G_OPTION_ARG_NONE, NULL, "Open the settings window",
+       NULL},
       {"list", 'l', 0, G_OPTION_ARG_NONE, NULL,
        "List registers (never prints secret contents)", NULL},
       {"quit", 'q', 0, G_OPTION_ARG_NONE, NULL, "Quit velloreg", NULL},
@@ -1963,6 +5015,7 @@ int main(int argc, char **argv) {
   g_signal_connect(app, "handle-local-options", G_CALLBACK(on_local_options),
                    NULL);
   g_signal_connect(app, "startup", G_CALLBACK(on_startup), NULL);
+  g_signal_connect(app, "shutdown", G_CALLBACK(on_shutdown), NULL);
   g_signal_connect(app, "command-line", G_CALLBACK(on_cmdline), NULL);
   int rc = g_application_run(G_APPLICATION(app), argc, argv);
   g_object_unref(app);
