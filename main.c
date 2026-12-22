@@ -1802,6 +1802,18 @@ static void blur_soon(void) {
   blur_retry = g_timeout_add(150, blur_retry_cb, NULL);
 }
 
+/* The blur region is in surface pixels: redo it whenever the size changes. */
+static void on_win_size(GtkWidget *w, GdkRectangle *a, gpointer d) {
+  (void)w;
+  (void)d;
+  static int last_w, last_h;
+  if (a->width == last_w && a->height == last_h)
+    return;
+  last_w = a->width;
+  last_h = a->height;
+  blur_soon();
+}
+
 /* ---- Look: Dracula palette, Velloware identity ---- */
 /* @A@ accent as r,g,b  @AH@ accent as #hex  @BG@ background alpha
  * @R@ corner radius */
@@ -2454,6 +2466,16 @@ static GtkWidget *small_label(const char *text, const char *cls) {
   gtk_label_set_ellipsize(GTK_LABEL(l), PANGO_ELLIPSIZE_END);
   if (cls)
     gtk_style_context_add_class(gtk_widget_get_style_context(l), cls);
+  return l;
+}
+
+/* A label's natural width is its whole text, even when it ellipsizes or
+ * wraps, and the popup window takes its children's natural width: one long
+ * line copied from a terminal would stretch it past the configured width.
+ * Labels outside the scrolled list therefore ask for no width of their own
+ * and take what the layout gives them. */
+static GtkWidget *fit_label(GtkWidget *l) {
+  gtk_label_set_max_width_chars(GTK_LABEL(l), 1);
   return l;
 }
 
@@ -3110,6 +3132,7 @@ static void build_window(void) {
                                 GTK_LAYER_SHELL_KEYBOARD_MODE_ON_DEMAND);
   }
 
+  g_signal_connect(win, "size-allocate", G_CALLBACK(on_win_size), NULL);
   frame = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_style_context_add_class(gtk_widget_get_style_context(frame), "vr-frame");
   gtk_widget_set_size_request(frame, cfg.width, cfg.height);
@@ -3147,7 +3170,7 @@ static void build_window(void) {
   gtk_widget_set_valign(cv, GTK_ALIGN_CENTER);
   gtk_box_pack_start(GTK_BOX(cv), small_label("clipboard", "cliptag"), FALSE,
                      FALSE, 0);
-  clip_prev = small_label("", "preview");
+  clip_prev = fit_label(small_label("", "preview"));
   gtk_box_pack_start(GTK_BOX(cv), clip_prev, FALSE, FALSE, 0);
   gtk_box_pack_start(GTK_BOX(cb), cv, TRUE, TRUE, 0);
   clip_hint = small_label("pin", "pin");
@@ -3186,8 +3209,9 @@ static void build_window(void) {
 
   /* Page: editor */
   GtkWidget *ep = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
-  ed_title = gtk_label_new("");
+  ed_title = fit_label(gtk_label_new(""));
   gtk_label_set_xalign(GTK_LABEL(ed_title), 0);
+  gtk_label_set_ellipsize(GTK_LABEL(ed_title), PANGO_ELLIPSIZE_END);
   gtk_style_context_add_class(gtk_widget_get_style_context(ed_title),
                               "heading");
   gtk_box_pack_start(GTK_BOX(ep), ed_title, FALSE, FALSE, 0);
@@ -3217,7 +3241,7 @@ static void build_window(void) {
   gtk_style_context_add_class(gtk_widget_get_style_context(mbox), "editbox");
   ed_media_img = gtk_image_new();
   gtk_box_pack_start(GTK_BOX(mbox), ed_media_img, TRUE, TRUE, 0);
-  ed_media_lbl = gtk_label_new("");
+  ed_media_lbl = fit_label(gtk_label_new(""));
   gtk_label_set_line_wrap(GTK_LABEL(ed_media_lbl), TRUE);
   gtk_label_set_line_wrap_mode(GTK_LABEL(ed_media_lbl), PANGO_WRAP_WORD_CHAR);
   gtk_style_context_add_class(gtk_widget_get_style_context(ed_media_lbl),
@@ -3231,7 +3255,7 @@ static void build_window(void) {
   g_signal_connect(ed_secret, "toggled", G_CALLBACK(on_secret_toggled), NULL);
   gtk_box_pack_start(GTK_BOX(ep), ed_secret, FALSE, FALSE, 0);
 
-  ed_error = gtk_label_new("");
+  ed_error = fit_label(gtk_label_new(""));
   gtk_label_set_xalign(GTK_LABEL(ed_error), 0);
   gtk_label_set_line_wrap(GTK_LABEL(ed_error), TRUE);
   gtk_style_context_add_class(gtk_widget_get_style_context(ed_error),
@@ -3257,7 +3281,7 @@ static void build_window(void) {
   brand_lbl = gtk_label_new(NULL);
   update_brand();
   gtk_box_pack_start(GTK_BOX(foot), brand_lbl, FALSE, FALSE, 0);
-  status_lbl = gtk_label_new("");
+  status_lbl = fit_label(gtk_label_new(""));
   gtk_label_set_ellipsize(GTK_LABEL(status_lbl), PANGO_ELLIPSIZE_END);
   gtk_label_set_xalign(GTK_LABEL(status_lbl), 1);
   gtk_box_pack_end(GTK_BOX(foot), status_lbl, TRUE, TRUE, 0);
