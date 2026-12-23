@@ -1,0 +1,24 @@
+pkgbase = velloreg
+	pkgdesc = Pinned clipboard registers for KDE Plasma: a tray popup next to Klipper
+	pkgver = 1.0.0
+	pkgrel = 1
+	url = https://github.com/Colgate13/velloreg
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	makedepends = clang
+	makedepends = pkgconf
+	depends = glibc
+	depends = gtk3
+	depends = gtk-layer-shell
+	depends = json-glib
+	depends = wayland
+	depends = glib2
+	depends = gdk-pixbuf2
+	depends = cairo
+	depends = hicolor-icon-theme
+	optdepends = plasma-workspace: tray icon, global shortcuts and blur (Plasma 6 on Wayland)
+	source = velloreg-1.0.0.tar.gz::https://github.com/Colgate13/velloreg/archive/refs/tags/v1.0.0.tar.gz
+	sha256sums = 62f55ab291a2ac0a88430ea1ca233ae986e8d58c14b4b3c551c3f2a1ce004b39
+
+pkgname = velloreg
