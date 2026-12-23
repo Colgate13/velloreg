@@ -11,6 +11,9 @@ copies.
 ![KDE Plasma](https://img.shields.io/badge/KDE%20Plasma-6%20·%20Wayland-ff79c6?style=flat-square&logo=kde&logoColor=white)
 ![single file](https://img.shields.io/badge/main.c-single%20file-50fa7b?style=flat-square)
 ![license](https://img.shields.io/badge/license-MIT-6272a4?style=flat-square)
+[![ci](https://img.shields.io/github/actions/workflow/status/Colgate13/velloreg/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/Colgate13/velloreg/actions/workflows/ci.yml)
+
+<img src="assets/demo.gif" width="460" alt="velloreg demo: pin what you copied, search, open at the mouse">
 
 </div>
 
@@ -112,6 +115,20 @@ desktop it still runs, but without the layer-shell popup, the blur, reading
 the clipboard and opening at the pointer.
 
 ## Install
+
+### Debian 13, Ubuntu 24.04+, KDE neon
+
+Download the `.deb` from the [latest release](https://github.com/Colgate13/velloreg/releases/latest), then:
+
+```bash
+sudo apt install ./velloreg_*_amd64.deb
+velloreg &
+```
+
+Then open the settings (right click on the tray icon) and turn on
+*start at login*.
+
+### From source
 
 ```bash
 git clone https://github.com/Colgate13/velloreg.git
@@ -235,6 +252,8 @@ make deps       install build dependencies (apt)
 make install    install to ~/.local/bin, icons and autostart
 make link       same, but symlink the binary to this checkout
 make uninstall  remove binary, icons and autostart (keeps your data)
+make deb        build a .deb package (needs dpkg-dev)
+make pkg-install  install under DESTDIR/PREFIX, for distro packages
 make format     format with clang-format (LLVM style)
 make lint       static analysis with clang --analyze
 make help       list everything

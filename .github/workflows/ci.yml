@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git \
+            clang clang-format libclang-rt-dev make pkg-config dpkg-dev file \
+            libgtk-3-dev libgtk-layer-shell-dev libjson-glib-dev libwayland-dev
+
+      - uses: actions/checkout@v4
+
+      - name: Build (release, hardened)
+        run: make
+
+      - name: Build (debug, ASan + UBSan)
+        run: make debug
+
+      - name: Check formatting
+        run: make format-check
+
+      - name: Static analysis
+        run: |
+          make lint 2>&1 | tee lint.log
+          ! grep -E 'warning:|error:' lint.log
+
+      - name: Smoke test
+        run: ./velloreg --version
+
+      - name: Build the .deb
+        run: make deb
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: velloreg-deb
+          path: "*.deb"

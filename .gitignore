@@ -3,6 +3,8 @@
 /velloreg-debug
 *.o
 *.plist
+/build
+*.deb
 
 # never commit a data file
 .velloreg

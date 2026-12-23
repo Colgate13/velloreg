@@ -15,10 +15,11 @@ endif
 PKG_CONFIG ?= pkg-config
 
 PKGS     := gtk+-3.0 gtk-layer-shell-0 json-glib-1.0 wayland-client
-DEB_DEPS := clang clang-format make pkg-config libgtk-3-dev \
+DEB_DEPS := clang clang-format libclang-rt-dev make pkg-config libgtk-3-dev \
             libgtk-layer-shell-dev libjson-glib-dev libwayland-dev
 
 PREFIX    ?= $(HOME)/.local
+LICENSE_DIR ?= $(PREFIX)/share/licenses/$(PROJECT)
 BINDIR    ?= $(PREFIX)/bin
 ICONDIR   ?= $(PREFIX)/share/icons/hicolor/scalable/apps
 AUTOSTART ?= $(HOME)/.config/autostart
@@ -30,7 +31,7 @@ HARDEN   := -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fstack-clash-protectio
             -fPIE -fcf-protection
 CFLAGS   ?= -O2 -g
 CFLAGS   += -std=c17 $(WARN)
-LDFLAGS  += -pie -Wl,-z,relro,-z,now,-z,noexecstack
+LDFLAGS  += -pie -Wl,-z,relro,-z,now,-z,noexecstack -Wl,--as-needed
 LDLIBS   += -lm
 
 PKG_CFLAGS = $(shell $(PKG_CONFIG) --cflags $(PKGS) 2>/dev/null)
@@ -46,7 +47,7 @@ say = @printf '  \033[1;35m%-9s\033[0m %s\n' "$(1)" "$(2)"
 
 .DEFAULT_GOAL := all
 .PHONY: all debug run check-deps deps install link icons autostart uninstall \
-        format format-check lint clean help
+        pkg-install deb format format-check lint clean help
 
 ## Build: release binary ./velloreg
 all: check-deps $(BIN)
@@ -111,6 +112,56 @@ uninstall:
 	$(Q)rm -f $(BINDIR)/$(BIN) $(AUTOSTART)/velloreg.desktop \
 		$(addprefix $(ICONDIR)/,$(notdir $(ICONS)))
 
+## Packaging: install under $(DESTDIR)$(PREFIX) (make pkg-install PREFIX=/usr)
+# Used by the .deb and by distro packages: binary, icons, a menu entry and the
+# license. No autostart entry: "start at login" is a switch in the settings.
+pkg-install: all
+	$(call say,INSTALL,$(DESTDIR)$(PREFIX))
+	$(Q)install -Dm 755 $(BIN) $(DESTDIR)$(PREFIX)/bin/$(BIN)
+	$(Q)install -d $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps
+	$(Q)install -m 644 $(ICONS) $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/
+	$(Q)install -d $(DESTDIR)$(PREFIX)/share/applications
+	$(Q)sed -e 's|@BINDIR@|$(PREFIX)/bin|g' -e '/^NoDisplay=/d' \
+		-e '/^X-KDE-autostart/d' velloreg.desktop \
+		> $(DESTDIR)$(PREFIX)/share/applications/velloreg.desktop
+	$(Q)printf 'Categories=Utility;\nKeywords=clipboard;klipper;pin;paste;\n' \
+		>> $(DESTDIR)$(PREFIX)/share/applications/velloreg.desktop
+	$(Q)chmod 644 $(DESTDIR)$(PREFIX)/share/applications/velloreg.desktop
+	$(if $(LICENSE_DIR),$(Q)install -Dm 644 LICENSE $(DESTDIR)$(LICENSE_DIR)/LICENSE)
+
+DEB_ARCH = $(shell dpkg --print-architecture 2>/dev/null)
+DEB_ROOT = build/deb-$(VERSION)
+DEB_FILE = $(PROJECT)_$(VERSION)_$(DEB_ARCH).deb
+
+## Packaging: build ./velloreg_<version>_<arch>.deb (needs dpkg-dev)
+deb: all
+	$(call say,DEB,$(DEB_FILE))
+	$(Q)test ! -e $(DEB_ROOT) || { echo "error: $(DEB_ROOT) exists, run: make clean"; exit 1; }
+	$(Q)install -d -m 755 $(DEB_ROOT) $(DEB_ROOT)/DEBIAN build/shlibs/debian
+	$(Q)$(MAKE) --no-print-directory pkg-install DESTDIR=$(CURDIR)/$(DEB_ROOT) \
+		PREFIX=/usr LICENSE_DIR=
+	$(Q)install -Dm 644 LICENSE $(DEB_ROOT)/usr/share/doc/$(PROJECT)/copyright
+	$(Q)printf 'Source: $(PROJECT)\n\nPackage: $(PROJECT)\nArchitecture: any\n' \
+		> build/shlibs/debian/control
+	$(Q)cd build/shlibs && dpkg-shlibdeps -O $(CURDIR)/$(DEB_ROOT)/usr/bin/$(BIN) \
+		| sed 's/^shlibs:Depends=//' > ../depends
+	$(Q){ echo 'Package: $(PROJECT)'; \
+	  echo 'Version: $(VERSION)'; \
+	  echo 'Architecture: $(DEB_ARCH)'; \
+	  echo 'Maintainer: Velloware <54006467+Colgate13@users.noreply.github.com>'; \
+	  echo "Installed-Size: $$(du -sk $(DEB_ROOT)/usr | cut -f1)"; \
+	  echo "Depends: $$(cat build/depends)"; \
+	  echo 'Recommends: plasma-workspace'; \
+	  echo 'Section: utils'; \
+	  echo 'Priority: optional'; \
+	  echo 'Homepage: https://github.com/Colgate13/velloreg'; \
+	  echo 'Description: pinned clipboard registers for KDE Plasma'; \
+	  echo ' A tray icon next to Klipper that keeps what you always need: text,'; \
+	  echo ' images, files and secrets that stay out of the clipboard history.'; \
+	  echo ' Global shortcuts, opening at the mouse pointer and KWin blur.'; \
+	} > $(DEB_ROOT)/DEBIAN/control
+	$(Q)dpkg-deb --root-owner-group -Zxz --build $(DEB_ROOT) $(DEB_FILE) >/dev/null
+
 ## Format main.c with clang-format (LLVM style, see .clang-format)
 format:
 	$(call say,FORMAT,$(SRC))
@@ -128,7 +179,8 @@ lint: check-deps
 ## Remove build outputs
 clean:
 	$(call say,CLEAN,$(BIN) $(BIN)-debug)
-	$(Q)rm -f $(BIN) $(BIN)-debug *.plist
+	$(Q)rm -f $(BIN) $(BIN)-debug *.plist *.deb
+	$(Q)rm -rf build
 
 ## Show this help
 help:
