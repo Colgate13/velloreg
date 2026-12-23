@@ -1,15 +1,17 @@
 # Maintainer: Velloware <54006467+Colgate13@users.noreply.github.com>
 pkgname=velloreg
-pkgver=1.0.0
+pkgver=1.1.0
 pkgrel=1
-pkgdesc="Pinned clipboard registers for KDE Plasma: a tray popup next to Klipper"
+pkgdesc="Pinned clipboard registers for KDE Plasma and GNOME"
 arch=('x86_64' 'aarch64')
 url="https://github.com/Colgate13/velloreg"
 license=('MIT')
 depends=('glibc' 'gtk3' 'gtk-layer-shell' 'json-glib' 'wayland' 'glib2' 'gdk-pixbuf2' 'cairo'
          'hicolor-icon-theme')
 makedepends=('clang' 'pkgconf')
-optdepends=('plasma-workspace: tray icon, global shortcuts and blur (Plasma 6 on Wayland)')
+optdepends=('plasma-workspace: popup next to the tray or at the mouse, KDE shortcuts and blur'
+            'xdg-desktop-portal-gnome: global shortcuts on GNOME 48+'
+            'gnome-shell-extension-appindicator: tray icon on GNOME')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 sha256sums=('62f55ab291a2ac0a88430ea1ca233ae986e8d58c14b4b3c551c3f2a1ce004b39')
 

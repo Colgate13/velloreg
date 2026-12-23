@@ -1,14 +1,17 @@
 /*
- * velloreg - pinned clipboard registers for KDE Plasma.
+ * velloreg - pinned clipboard registers for Linux desktops.
  *
- * A tiny companion to Klipper: the things you always need at hand (emails,
- * commands, addresses, passwords, screenshots, files) live in "registers"
- * r0, r1, r2... one click or one shortcut away.
+ * A tiny companion to your clipboard history: the things you always need at
+ * hand (emails, commands, addresses, passwords, screenshots, files) live in
+ * "registers" r0, r1, r2... one click or one shortcut away.
  *
- * Single file. Tray icon via StatusNotifierItem (D-Bus), a popup through
- * layer-shell with KWin blur (org_kde_kwin_blur), the clipboard via wlr
- * data-control (the protocol Klipper itself uses), global shortcuts via KDE's
- * kglobalaccel, and two JSON files:
+ * Single file, one program for every desktop; it uses what the desktop has.
+ * On KDE Plasma: a popup through layer-shell with KWin blur, the clipboard
+ * via wlr data-control (the protocol Klipper itself uses) and shortcuts via
+ * kglobalaccel. Elsewhere (GNOME): a plain window, GTK's clipboard (read
+ * while the popup has the focus) and shortcuts via the GlobalShortcuts
+ * portal. Tray icon via StatusNotifierItem (D-Bus) wherever a tray exists,
+ * and two JSON files:
  *   ~/.velloreg                     registers (mode 0600, path configurable)
  *   ~/.config/velloreg/config.json  settings (also edited by the gear button)
  *
@@ -65,7 +68,7 @@
 #define APP_ID "com.velloware.velloreg"
 #define APP_PATH "/com/velloware/velloreg"
 #define APP_NAME "velloreg"
-#define APP_VERSION "1.0.0"
+#define APP_VERSION "1.1.0"
 #define STORE_NAME ".velloreg"
 #define RELOAD_DEBOUNCE_MS 300
 #define FLASH_SECS 4
@@ -930,6 +933,10 @@ static char *edit_media_text; /* image/files content kept for "save as new" */
 static GBytes *edit_media_png;
 static gint64 last_hide;
 static int last_x = -1, last_y = -1;
+/* What the desktop offers, found at startup. KDE Plasma has it all; other
+ * desktops (GNOME) get a plain window, GTK's clipboard and portal shortcuts. */
+static gboolean has_kwin;      /* KWin answers on D-Bus */
+static char *activation_token; /* lets the next popup take the focus */
 static gboolean reload_pending;
 static guint reload_timer, flash_timer, blur_retry, armed_timer;
 static int armed_delete = -1;
@@ -1171,6 +1178,7 @@ static struct {
   gboolean secret;
 } clip;
 static guint clip_timer;
+static gboolean gtk_owned; /* our copy is served through GTK */
 
 static gboolean clip_live(void) { return clip.text || clip.png; }
 
@@ -1182,22 +1190,66 @@ static void clip_drop(void) {
   clip.kind = KIND_TEXT;
 }
 
+/* The bytes we serve for one MIME type. Free with wipe_buf(). */
+static char *clip_payload(const char *mime, size_t *len) {
+  char *buf;
+  if (strcmp(mime, "x-kde-passwordManagerHint") == 0) {
+    buf = g_strdup("secret");
+  } else if (clip.kind == KIND_IMAGE) {
+    gsize n = 0;
+    const void *p = clip.png ? g_bytes_get_data(clip.png, &n) : NULL;
+    buf = g_malloc(n ? n : 1);
+    if (n)
+      memcpy(buf, p, n);
+    *len = n;
+    return buf;
+  } else if (clip.kind == KIND_FILES) {
+    UriForm f = strcmp(mime, "text/uri-list") == 0 ? URIS_LIST
+                : strcmp(mime, "x-special/gnome-copied-files") == 0
+                    ? URIS_GNOME
+                    : URIS_PATHS;
+    buf = uris_as(clip.text, f);
+  } else {
+    buf = g_strdup(clip.text);
+  }
+  *len = strlen(buf);
+  return buf;
+}
+
+static void wipe_buf(char *buf, size_t len) {
+  explicit_bzero(buf, len);
+  g_free(buf);
+}
+
+/* GTK target infos */
+enum { TGT_TEXT, TGT_HINT, TGT_RAW };
+
 static void clip_get(GtkClipboard *cb, GtkSelectionData *sd, guint info,
                      gpointer d) {
   (void)cb;
   (void)d;
-  if (!clip.text)
+  if (!clip_live())
     return;
-  if (info == 1)
-    gtk_selection_data_set(sd, gtk_selection_data_get_target(sd), 8,
-                           (const guchar *)"secret", 6);
-  else
-    gtk_selection_data_set_text(sd, clip.text, -1);
+  GdkAtom target = gtk_selection_data_get_target(sd);
+  char *mime = gdk_atom_name(target);
+  size_t len = 0;
+  if (info == TGT_TEXT) { /* GTK converts to whichever text type was asked */
+    char *t = clip_payload("text/plain", &len);
+    gtk_selection_data_set_text(sd, t, (gint)len);
+    wipe_buf(t, len);
+  } else {
+    char *buf = clip_payload(
+        info == TGT_HINT ? "x-kde-passwordManagerHint" : mime, &len);
+    gtk_selection_data_set(sd, target, 8, (const guchar *)buf, (gint)len);
+    wipe_buf(buf, len);
+  }
+  g_free(mime);
 }
 
 static void clip_clear(GtkClipboard *cb, gpointer d) {
   (void)cb;
   (void)d;
+  gtk_owned = FALSE;
   clip_drop();
 }
 
@@ -1229,8 +1281,9 @@ static guint clip_idle;
 static void offer_free(Offer *of) {
   if (!of)
     return;
-  wl_proxy_marshal_flags(of->proxy, 1, NULL, wl_proxy_get_version(of->proxy),
-                         WL_MARSHAL_FLAG_DESTROY);
+  if (of->proxy) /* NULL: a list of types GTK gave us */
+    wl_proxy_marshal_flags(of->proxy, 1, NULL, wl_proxy_get_version(of->proxy),
+                           WL_MARSHAL_FLAG_DESTROY);
   g_ptr_array_unref(of->mimes);
   g_free(of);
 }
@@ -1324,27 +1377,8 @@ static void dc_send(void *d, struct wl_proxy *src, const char *mime,
     close(fd);
     return;
   }
-  char *buf;
   size_t len = 0;
-  if (strcmp(mime, "x-kde-passwordManagerHint") == 0) {
-    buf = g_strdup("secret");
-  } else if (clip.kind == KIND_IMAGE) {
-    gsize n = 0;
-    const void *p = g_bytes_get_data(clip.png, &n);
-    buf = g_malloc(n ? n : 1);
-    memcpy(buf, p, n);
-    len = n;
-  } else if (clip.kind == KIND_FILES) {
-    UriForm f = strcmp(mime, "text/uri-list") == 0 ? URIS_LIST
-                : strcmp(mime, "x-special/gnome-copied-files") == 0
-                    ? URIS_GNOME
-                    : URIS_PATHS;
-    buf = uris_as(clip.text, f);
-  } else {
-    buf = g_strdup(clip.text);
-  }
-  if (clip.kind != KIND_IMAGE || !strcmp(mime, "x-kde-passwordManagerHint"))
-    len = strlen(buf);
+  char *buf = clip_payload(mime, &len);
   SendJob *j = g_new0(SendJob, 1);
   j->fd = fd;
   j->len = len;
@@ -1426,27 +1460,41 @@ static gboolean dc_copy(const Item *it) {
   return TRUE;
 }
 
-/* Fallback for sessions without data-control (text only; needs a recent
- * input event). */
-static gboolean gtk_copy(const char *text, gboolean secret) {
+/* Without data-control (GNOME and others) GTK serves the copy. Wayland only
+ * accepts it right after an input event on our window: the click or key
+ * that chose the register. */
+static gboolean gtk_copy(const Item *it) {
   GtkTargetList *tl = gtk_target_list_new(NULL, 0);
-  gtk_target_list_add_text_targets(tl, 0);
-  if (secret)
+  if (it->kind == KIND_IMAGE) {
+    gtk_target_list_add(tl, gdk_atom_intern_static_string("image/png"), 0,
+                        TGT_RAW);
+  } else {
+    if (it->kind == KIND_FILES) {
+      gtk_target_list_add(tl, gdk_atom_intern_static_string("text/uri-list"), 0,
+                          TGT_RAW);
+      gtk_target_list_add(
+          tl, gdk_atom_intern_static_string("x-special/gnome-copied-files"), 0,
+          TGT_RAW);
+    }
+    gtk_target_list_add_text_targets(tl, TGT_TEXT);
+  }
+  if (it->secret)
     gtk_target_list_add(
-        tl, gdk_atom_intern_static_string("x-kde-passwordManagerHint"), 0, 1);
+        tl, gdk_atom_intern_static_string("x-kde-passwordManagerHint"), 0,
+        TGT_HINT);
   int n = 0;
   GtkTargetEntry *t = gtk_target_table_new_from_list(tl, &n);
 
   clip_drop();
-  char *copy = g_strdup(text);
   gboolean ok =
       gtk_clipboard_set_with_data(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), t,
                                   (guint)n, clip_get, clip_clear, NULL);
-  if (ok) {
-    clip.text = copy;
-    clip.secret = secret;
-  } else {
-    wipe_free(copy);
+  if (ok) { /* after set: setting clears (and drops) the previous copy */
+    clip.kind = it->kind;
+    clip.text = it->kind == KIND_IMAGE ? NULL : g_strdup(it->text);
+    clip.png = it->png ? g_bytes_ref(it->png) : NULL;
+    clip.secret = it->secret;
+    gtk_owned = TRUE;
   }
   gtk_target_table_free(t, n);
   gtk_target_list_unref(tl);
@@ -1476,8 +1524,7 @@ static gboolean copy_item(guint idx) {
   if (idx >= items->len)
     return FALSE;
   Item *it = items->pdata[idx];
-  gboolean ok =
-      dc_copy(it) || (it->kind == KIND_TEXT && gtk_copy(it->text, it->secret));
+  gboolean ok = dc_copy(it) || (!dc_device && gtk_copy(it));
   if (clip_timer) {
     g_source_remove(clip_timer);
     clip_timer = 0;
@@ -1548,8 +1595,72 @@ static gboolean read_timeout(gpointer d) {
   return G_SOURCE_REMOVE;
 }
 
+/* Without data-control GTK reads the clipboard, which Wayland allows only
+ * while one of our windows has the keyboard focus. A late answer after the
+ * timeout is dropped. */
+typedef struct {
+  int refs; /* the GTK callback and the timer */
+  gboolean ended;
+  guint timer;
+  gsize max;
+  ReadDone done;
+  gpointer user;
+} GtkRead;
+
+static void gtk_read_unref(GtkRead *j) {
+  if (--j->refs == 0)
+    g_free(j);
+}
+
+static void gtk_read_end(GtkRead *j, const guchar *d, gsize n) {
+  if (j->ended)
+    return;
+  j->ended = TRUE;
+  if (j->timer) {
+    g_source_remove(j->timer);
+    j->timer = 0;
+    j->refs--;
+  }
+  j->done((guint8 *)d, n, j->user);
+}
+
+static void gtk_read_got(GtkClipboard *cb, GtkSelectionData *sd, gpointer d) {
+  (void)cb;
+  GtkRead *j = d;
+  gint n = sd ? gtk_selection_data_get_length(sd) : -1;
+  const guchar *p = sd ? gtk_selection_data_get_data(sd) : NULL;
+  gboolean ok = p && n > 0 && (gsize)n <= j->max;
+  gtk_read_end(j, ok ? p : NULL, ok ? (gsize)n : 0);
+  gtk_read_unref(j);
+}
+
+static gboolean gtk_read_timeout(gpointer d) {
+  GtkRead *j = d;
+  j->timer = 0;
+  j->refs--;
+  gtk_read_end(j, NULL, 0);
+  if (j->refs == 0)
+    g_free(j);
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean gtk_receive(const char *mime, gsize max, ReadDone done,
+                            gpointer user) {
+  GtkRead *j = g_new0(GtkRead, 1);
+  j->refs = 2;
+  j->max = max;
+  j->done = done;
+  j->user = user;
+  j->timer = g_timeout_add(READ_TIMEOUT_MS, gtk_read_timeout, j);
+  gtk_clipboard_request_contents(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
+                                 gdk_atom_intern(mime, FALSE), gtk_read_got, j);
+  return TRUE;
+}
+
 static gboolean clip_receive(const char *mime, gsize max, ReadDone done,
                              gpointer user) {
+  if (sel_offer && !sel_offer->proxy)
+    return gtk_receive(mime, max, done, user);
   int p[2];
   if (!sel_offer || pipe2(p, O_CLOEXEC) != 0)
     return FALSE;
@@ -1751,6 +1862,72 @@ static void fetch_start(gboolean read_secret, FetchDone done) {
   fetch_step(f);
 }
 
+/* Without data-control the clipboard's types come from GTK: asked whenever
+ * our window gets the focus (the only time Wayland shows them to us) and
+ * whenever GTK sees the clipboard change. */
+static guint gtk_offer_ask;  /* the latest request; older answers are stale */
+static gboolean pin_pending; /* pin once the clipboard has been read */
+static guint pin_timer;
+static void pin_clipboard(void);
+
+static gboolean pin_settled(gpointer d) {
+  (void)d;
+  pin_timer = 0;
+  pin_pending = FALSE;
+  pin_clipboard();
+  return G_SOURCE_REMOVE;
+}
+
+static void gtk_offer_got(GtkClipboard *cb, GdkAtom *atoms, gint n,
+                          gpointer d) {
+  (void)cb;
+  if (GPOINTER_TO_UINT(d) != gtk_offer_ask)
+    return;
+  Offer *of = NULL;
+  if (atoms && n > 0) {
+    of = g_new0(Offer, 1);
+    of->mimes = g_ptr_array_new_with_free_func(g_free);
+    for (gint i = 0; i < n && i < 128; i++)
+      g_ptr_array_add(of->mimes, gdk_atom_name(atoms[i]));
+  }
+  offer_free(sel_offer);
+  sel_offer = of;
+  sel_serial++;
+  if (pin_pending) { /* focus and clipboard arrive in a burst: let it settle */
+    if (pin_timer)
+      g_source_remove(pin_timer);
+    pin_timer = g_timeout_add(250, pin_settled, NULL);
+  }
+  if (!clip_idle)
+    clip_idle = g_idle_add(clip_changed_idle, NULL);
+}
+
+static void gtk_offer_refresh(void) {
+  if (dc_device)
+    return;
+  gtk_clipboard_request_targets(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
+                                gtk_offer_got,
+                                GUINT_TO_POINTER(++gtk_offer_ask));
+}
+
+/* While we are not focused the compositor hides the clipboard from us, so
+ * what we saw last may be stale: forget it. */
+static void gtk_offer_forget(void) {
+  if (dc_device || !sel_offer)
+    return;
+  gtk_offer_ask++;
+  offer_free(sel_offer);
+  sel_offer = NULL;
+  sel_serial++;
+}
+
+static void on_owner_change(GtkClipboard *cb, GdkEvent *e, gpointer d) {
+  (void)cb;
+  (void)e;
+  (void)d;
+  gtk_offer_refresh();
+}
+
 /* ---- Blur ---- */
 static void blur_release(void) {
   if (blur_obj) {
@@ -1770,7 +1947,7 @@ static void blur_apply(void) {
     return;
   if (!blur_mgr || !wl_comp) {
     static gboolean warned;
-    if (!warned)
+    if (!warned && has_kwin)
       g_message("velloreg: KWin blur is not available (is the Blur desktop "
                 "effect enabled?)");
     warned = TRUE;
@@ -1907,6 +2084,12 @@ static const char css_template[] =
     "  font-size: smaller; }\n"
     ".vr-frame .actions button { min-width: 24px; min-height: 24px;"
     "  padding: 2px; border-radius: 5px; }\n"
+    /* Flat buttons look the same whatever the GTK theme (Breeze, Adwaita) */
+    ".vr-frame button.flat, .vr-frame .actions button { background-image: none;"
+    "  background-color: transparent; border-color: transparent;"
+    "  box-shadow: none; text-shadow: none; -gtk-icon-shadow: none; }\n"
+    ".vr-frame button.flat:hover, .vr-frame .actions button:hover"
+    "  { background-color: rgba(@A@,0.25); }\n"
     ".vr-frame .actions button.armed { background-image: none;"
     "  background-color: rgba(255,85,85,0.45); }\n"
     ".vr-frame .placeholder { color: #8b97c6; font-family: monospace;"
@@ -2002,7 +2185,9 @@ static void load_css(void) {
              (int)lround(a.green * 255), (int)lround(a.blue * 255));
   g_snprintf(hex, sizeof hex, "#%02x%02x%02x", (int)lround(a.red * 255),
              (int)lround(a.green * 255), (int)lround(a.blue * 255));
-  g_ascii_formatd(bg, sizeof bg, "%.2f", cfg.opacity / 100.0);
+  /* With nothing to blur the background, see-through text is hard to read. */
+  int opacity = blur_mgr ? cfg.opacity : MAX(cfg.opacity, 96);
+  g_ascii_formatd(bg, sizeof bg, "%.2f", opacity / 100.0);
   g_snprintf(rad, sizeof rad, "%d", cfg.radius);
 
   GString *s = g_string_new(css_template);
@@ -2137,6 +2322,10 @@ static void show_popup(Place p, int x, int y, gboolean have_pos) {
   gtk_stack_set_visible_child_name(GTK_STACK(stack), "list");
   gtk_list_box_unselect_all(GTK_LIST_BOX(listbox));
   update_status();
+  GdkDisplay *dpy = gdk_display_get_default();
+  if (activation_token && GDK_IS_WAYLAND_DISPLAY(dpy)) /* a shortcut's token */
+    gdk_wayland_display_set_startup_notification_id(dpy, activation_token);
+  g_clear_pointer(&activation_token, g_free);
   gtk_widget_show(win);
   gtk_window_present(GTK_WINDOW(win));
   gtk_widget_grab_focus(search);
@@ -2150,6 +2339,7 @@ static void hide_popup(void) {
   clear_editor_fields(); /* never keep a typed secret around */
   g_clear_pointer(&cur, fetch_free);
   gtk_widget_hide(win);
+  gtk_offer_forget();
   last_hide = g_get_monotonic_time();
 }
 
@@ -2169,6 +2359,14 @@ static gboolean on_focus_out(GtkWidget *w, GdkEvent *e, gpointer d) {
   (void)e;
   (void)d;
   hide_popup();
+  return FALSE;
+}
+
+static gboolean on_focus_in(GtkWidget *w, GdkEvent *e, gpointer d) {
+  (void)w;
+  (void)e;
+  (void)d;
+  gtk_offer_refresh(); /* now we may see the clipboard */
   return FALSE;
 }
 
@@ -2267,8 +2465,8 @@ static void toggle_at_pointer(void) {
   }
   if (ptr_waiting)
     return;
-  if (!bus || !pointer_js_path) {
-    show_popup(PLACE_CENTER, 0, 0, FALSE);
+  if (!bus || !pointer_js_path) { /* not KDE: the desktop places windows */
+    toggle_popup(PLACE_CENTER, 0, 0, FALSE);
     return;
   }
   ptr_waiting = TRUE;
@@ -2787,7 +2985,8 @@ static void clipbar_fetched(Fetch *f) {
 }
 
 static void clipbar_refresh(void) {
-  if (!cfg.show_clipboard || !popup_visible() || !sel_offer || dc_source) {
+  if (!cfg.show_clipboard || !popup_visible() || !sel_offer || dc_source ||
+      gtk_owned) {
     gtk_widget_hide(clipbar); /* off, empty, or our own copy */
     return;
   }
@@ -2854,9 +3053,25 @@ static void pin_fetched(Fetch *f) {
   fetch_free(f);
 }
 
+static gboolean pin_gave_up(gpointer d) {
+  (void)d;
+  pin_timer = 0;
+  if (pin_pending) {
+    pin_pending = FALSE;
+    report("could not read the clipboard: velloreg did not get the focus");
+  }
+  return G_SOURCE_REMOVE;
+}
+
 static void pin_clipboard(void) {
-  if (!dc_device) {
-    report("cannot read the clipboard (no data-control support)");
+  if (!dc_device && !popup_visible()) {
+    /* Only a focused window may read the clipboard here: open the popup and
+     * pin as soon as it has looked. */
+    pin_pending = TRUE;
+    if (pin_timer)
+      g_source_remove(pin_timer);
+    pin_timer = g_timeout_add(2500, pin_gave_up, NULL);
+    show_popup(PLACE_TRAY, 0, 0, FALSE);
     return;
   }
   if (cur && cur->serial == sel_serial && !cur->hidden && cur->found) {
@@ -2893,7 +3108,7 @@ static void on_secret_toggled(GtkToggleButton *t, gpointer d) {
 
 static void update_secret_label(void) {
   char *s = g_strdup_printf(
-      "secret: hidden, kept out of Klipper history, cleared after %d s",
+      "secret: hidden, kept out of clipboard history, cleared after %d s",
       cfg.secret_secs);
   gtk_button_set_label(GTK_BUTTON(ed_secret), s);
   gtk_label_set_line_wrap(GTK_LABEL(gtk_bin_get_child(GTK_BIN(ed_secret))),
@@ -3359,6 +3574,7 @@ static void build_window(void) {
   g_signal_connect(win, "map-event", G_CALLBACK(on_map), NULL);
   g_signal_connect(win, "unmap-event", G_CALLBACK(on_unmap), NULL);
   g_signal_connect(win, "focus-out-event", G_CALLBACK(on_focus_out), NULL);
+  g_signal_connect(win, "focus-in-event", G_CALLBACK(on_focus_in), NULL);
   g_signal_connect(win, "key-press-event", G_CALLBACK(on_key), NULL);
   g_signal_connect(win, "delete-event", G_CALLBACK(gtk_widget_hide_on_delete),
                    NULL);
@@ -3396,6 +3612,17 @@ static Action actions[N_ACTIONS] = {
 };
 static gboolean kga_ok;
 static int recording = -1; /* action whose keys are being recorded */
+
+/* Shortcuts through the desktop portal (see portal_start) */
+static gboolean portal_ok;              /* our shortcuts are bound */
+static guint32 portal_version;          /* 2+: can open its settings */
+static char *portal_trigger[N_ACTIONS]; /* as the desktop describes it */
+static const char *portal_note;         /* why there are no shortcuts */
+
+static char *portal_text(int a) {
+  return g_strdup(portal_trigger[a] && *portal_trigger[a] ? portal_trigger[a]
+                                                          : "not set");
+}
 
 static GVariant *action_id(int a) {
   const char *v[] = {APP_NAME, actions[a].id, APP_NAME, actions[a].friendly};
@@ -3471,30 +3698,53 @@ static char *shortcut_text(int k) {
   return g_string_free(s, FALSE);
 }
 
+static const struct {
+  guint gdk;
+  int qt;
+} qt_map[] = {{GDK_KEY_Tab, 0x01000001},       {GDK_KEY_Return, 0x01000004},
+              {GDK_KEY_KP_Enter, 0x01000005},  {GDK_KEY_Insert, 0x01000006},
+              {GDK_KEY_Pause, 0x01000008},     {GDK_KEY_Print, 0x01000009},
+              {GDK_KEY_Home, 0x01000010},      {GDK_KEY_End, 0x01000011},
+              {GDK_KEY_Left, 0x01000012},      {GDK_KEY_Up, 0x01000013},
+              {GDK_KEY_Right, 0x01000014},     {GDK_KEY_Down, 0x01000015},
+              {GDK_KEY_Page_Up, 0x01000016},   {GDK_KEY_Page_Down, 0x01000017},
+              {GDK_KEY_Menu, 0x01000055},      {GDK_KEY_Delete, 0x01000007},
+              {GDK_KEY_BackSpace, 0x01000003}, {GDK_KEY_Escape, 0x01000000}};
+
 /* GDK keyval (as typed without Shift) -> Qt key, or 0. */
 static int qt_key(guint kv) {
-  static const struct {
-    guint gdk;
-    int qt;
-  } map[] = {{GDK_KEY_Tab, 0x01000001},      {GDK_KEY_Return, 0x01000004},
-             {GDK_KEY_KP_Enter, 0x01000005}, {GDK_KEY_Insert, 0x01000006},
-             {GDK_KEY_Pause, 0x01000008},    {GDK_KEY_Print, 0x01000009},
-             {GDK_KEY_Home, 0x01000010},     {GDK_KEY_End, 0x01000011},
-             {GDK_KEY_Left, 0x01000012},     {GDK_KEY_Up, 0x01000013},
-             {GDK_KEY_Right, 0x01000014},    {GDK_KEY_Down, 0x01000015},
-             {GDK_KEY_Page_Up, 0x01000016},  {GDK_KEY_Page_Down, 0x01000017},
-             {GDK_KEY_Menu, 0x01000055},     {GDK_KEY_Delete, 0x01000007},
-             {GDK_KEY_BackSpace, 0x01000003}};
   if (kv >= 'a' && kv <= 'z')
     return (int)(kv - 'a' + 'A');
   if (kv >= 0x20 && kv < 0x7f)
     return (int)kv;
   if (kv >= GDK_KEY_F1 && kv <= GDK_KEY_F35)
     return QT_F1 + (int)(kv - GDK_KEY_F1);
-  for (size_t i = 0; i < G_N_ELEMENTS(map); i++)
-    if (map[i].gdk == kv)
-      return map[i].qt;
+  for (size_t i = 0; i < G_N_ELEMENTS(qt_map); i++)
+    if (qt_map[i].gdk == kv && kv != GDK_KEY_Escape)
+      return qt_map[i].qt;
   return 0;
+}
+
+/* Qt key with modifiers -> a trigger as the XDG shortcuts spec writes it
+ * ("LOGO+CTRL+v"), or NULL. */
+static char *xdg_trigger(int k) {
+  int key = k & ~QT_MODS;
+  guint kv = 0;
+  if (key > 0x20 && key < 0x7f)
+    kv = (guint)g_ascii_tolower((char)key);
+  else if (key == 0x20)
+    kv = GDK_KEY_space;
+  else if (key >= QT_F1 && key < QT_F1 + 35)
+    kv = GDK_KEY_F1 + (guint)(key - QT_F1);
+  for (size_t i = 0; i < G_N_ELEMENTS(qt_map) && !kv; i++)
+    if (qt_map[i].qt == key)
+      kv = qt_map[i].gdk;
+  const char *name = kv ? gdk_keyval_name(kv) : NULL;
+  if (!name)
+    return NULL;
+  return g_strdup_printf("%s%s%s%s%s", k & QT_CTRL ? "CTRL+" : "",
+                         k & QT_ALT ? "ALT+" : "", k & QT_SHIFT ? "SHIFT+" : "",
+                         k & QT_META ? "LOGO+" : "", name);
 }
 
 static void shortcut_labels(void) {
@@ -3506,7 +3756,7 @@ static void shortcut_labels(void) {
       gtk_button_set_label(GTK_BUTTON(actions[a].btn), "press keys…");
       gtk_style_context_add_class(sc, "recording");
     } else {
-      char *t = shortcut_text(actions[a].cur);
+      char *t = kga_ok ? shortcut_text(actions[a].cur) : portal_text(a);
       gtk_button_set_label(GTK_BUTTON(actions[a].btn), t);
       gtk_style_context_remove_class(sc, "recording");
       g_free(t);
@@ -3711,6 +3961,338 @@ static void shortcuts_stop(void) {
   }
 }
 
+/* ---- Global shortcuts (XDG desktop portal: GNOME and others) ----
+ * Without kglobalaccel, shortcuts go through the GlobalShortcuts portal: the
+ * desktop asks the user once to confirm the keys, then keeps them. A private
+ * connection lets us tell the portal our app ID before GTK talks to it. */
+#define PORTAL_NAME "org.freedesktop.portal.Desktop"
+#define PORTAL_PATH "/org/freedesktop/portal/desktop"
+#define PORTAL_GS "org.freedesktop.portal.GlobalShortcuts"
+
+static GDBusConnection *portal_bus;
+static char *portal_session;
+static guint portal_lock_timer;
+static void sc_status(void);
+
+/* main() makes us non-dumpable, which also hides /proc/<pid>/root; the
+ * portal reads it once per connection to tell a host app from a sandboxed
+ * one, then remembers the answer. So we stay dumpable only until the
+ * portal has seen us (at most a few seconds, at startup). */
+static void portal_lock(void) {
+  prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+  if (portal_lock_timer) {
+    g_source_remove(portal_lock_timer);
+    portal_lock_timer = 0;
+  }
+}
+
+static gboolean portal_lock_due(gpointer d) {
+  (void)d;
+  portal_lock_timer = 0;
+  portal_lock();
+  return G_SOURCE_REMOVE;
+}
+
+typedef void (*PortalDone)(guint32 code, GVariant *res);
+typedef struct {
+  guint sub;
+  PortalDone done;
+} PortalReq;
+
+static void portal_response(GDBusConnection *c, const gchar *sender,
+                            const gchar *path, const gchar *iface,
+                            const gchar *sig, GVariant *p, gpointer d) {
+  (void)sender;
+  (void)path;
+  (void)iface;
+  (void)sig;
+  PortalReq *r = d;
+  guint32 code = 2;
+  GVariant *res = NULL;
+  g_variant_get(p, "(u@a{sv})", &code, &res);
+  g_dbus_connection_signal_unsubscribe(c, r->sub);
+  r->done(code, res);
+  g_variant_unref(res);
+  g_free(r);
+}
+
+static void portal_sent(GObject *src, GAsyncResult *res, gpointer d) {
+  GError *e = NULL;
+  GVariant *v = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &e);
+  if (v) { /* the answer comes later, as a Response signal */
+    g_variant_unref(v);
+    return;
+  }
+  PortalReq *r = d;
+  g_message("velloreg: shortcuts portal: %s", e->message);
+  g_error_free(e);
+  g_dbus_connection_signal_unsubscribe(portal_bus, r->sub);
+  r->done(2, NULL);
+  g_free(r);
+}
+
+/* One request; its options dict must carry handle_token = token. */
+static void portal_request(const char *method, GVariant *params,
+                           const char *token, PortalDone done) {
+  char *sender = g_strdup(g_dbus_connection_get_unique_name(portal_bus) + 1);
+  for (char *s = sender; *s; s++)
+    if (*s == '.')
+      *s = '_';
+  char *path = g_strdup_printf(PORTAL_PATH "/request/%s/%s", sender, token);
+  PortalReq *r = g_new0(PortalReq, 1);
+  r->done = done;
+  r->sub = g_dbus_connection_signal_subscribe(
+      portal_bus, PORTAL_NAME, "org.freedesktop.portal.Request", "Response",
+      path, NULL, G_DBUS_SIGNAL_FLAGS_NONE, portal_response, r, NULL);
+  g_dbus_connection_call(portal_bus, PORTAL_NAME, PORTAL_PATH, PORTAL_GS,
+                         method, params, G_VARIANT_TYPE("(o)"),
+                         G_DBUS_CALL_FLAGS_NONE, -1, NULL, portal_sent, r);
+  g_free(path);
+  g_free(sender);
+}
+
+static char *portal_token(void) {
+  static guint n;
+  return g_strdup_printf("velloreg%u", ++n);
+}
+
+/* "Press <Control><Super>v" (GNOME) -> "Ctrl+Super+V". Anything else is
+ * shown as the desktop wrote it. */
+static char *pretty_trigger(const char *t) {
+  if (!t)
+    return NULL;
+  if (g_str_has_prefix(t, "Press "))
+    t += 6;
+  if (*t != '<')
+    return g_strdup(t);
+  static const struct {
+    const char *from, *to;
+  } mods[] = {{"<Control>", "Ctrl+"}, {"<Primary>", "Ctrl+"},
+              {"<Super>", "Super+"},  {"<Alt>", "Alt+"},
+              {"<Shift>", "Shift+"},  {"<Meta>", "Meta+"}};
+  GString *s = g_string_new(NULL);
+  while (*t == '<') {
+    gboolean known = FALSE;
+    for (size_t i = 0; i < G_N_ELEMENTS(mods) && !known; i++)
+      if (g_str_has_prefix(t, mods[i].from)) {
+        g_string_append(s, mods[i].to);
+        t += strlen(mods[i].from);
+        known = TRUE;
+      }
+    if (!known)
+      break;
+  }
+  if (t[0] && !t[1])
+    g_string_append_c(s, g_ascii_toupper(t[0]));
+  else
+    g_string_append(s, t);
+  return g_string_free(s, FALSE);
+}
+
+static void portal_read(GVariant *list) {
+  GVariantIter it;
+  const char *id = NULL;
+  GVariant *props = NULL;
+  g_variant_iter_init(&it, list);
+  while (g_variant_iter_next(&it, "(&s@a{sv})", &id, &props)) {
+    for (int a = 0; a < N_ACTIONS; a++)
+      if (g_str_equal(id, actions[a].id)) {
+        g_free(portal_trigger[a]);
+        portal_trigger[a] = NULL;
+        const char *t = NULL;
+        if (g_variant_lookup(props, "trigger_description", "&s", &t))
+          portal_trigger[a] = pretty_trigger(t);
+      }
+    g_variant_unref(props);
+  }
+  shortcut_labels();
+}
+
+static void portal_bound(guint32 code, GVariant *res) {
+  GVariant *list = res ? g_variant_lookup_value(res, "shortcuts",
+                                                G_VARIANT_TYPE("a(sa{sv})"))
+                       : NULL;
+  /* GNOME answers "failed" when one shortcut was left without keys, yet
+   * binds the others: what it lists is what counts. */
+  if (!list || g_variant_n_children(list) == 0) {
+    portal_note = code == 1 ? "the shortcuts were not confirmed"
+                            : "the desktop refused the shortcuts";
+    g_message("velloreg: %s (answer %u)", portal_note, code);
+  } else {
+    portal_ok = TRUE;
+    portal_note = NULL;
+    portal_read(list);
+    g_message("velloreg: shortcuts bound through the desktop portal");
+  }
+  if (list)
+    g_variant_unref(list);
+  sc_status();
+}
+
+static void portal_bind(void) {
+  GVariantBuilder sc;
+  g_variant_builder_init(&sc, G_VARIANT_TYPE("a(sa{sv})"));
+  for (int a = 0; a < N_ACTIONS; a++) {
+    if (a == ACT_POINTER) /* only KWin tells us where the pointer is */
+      continue;
+    GVariantBuilder o;
+    g_variant_builder_init(&o, G_VARIANT_TYPE_VARDICT);
+    g_variant_builder_add(&o, "{sv}", "description",
+                          g_variant_new_string(a == ACT_TRAY
+                                                   ? "Open velloreg"
+                                                   : actions[a].friendly));
+    char *t = actions[a].def ? xdg_trigger(actions[a].def) : NULL;
+    if (t)
+      g_variant_builder_add(&o, "{sv}", "preferred_trigger",
+                            g_variant_new_take_string(t));
+    g_variant_builder_add(&sc, "(s@a{sv})", actions[a].id,
+                          g_variant_builder_end(&o));
+  }
+  char *tok = portal_token();
+  GVariantBuilder opt;
+  g_variant_builder_init(&opt, G_VARIANT_TYPE_VARDICT);
+  g_variant_builder_add(&opt, "{sv}", "handle_token",
+                        g_variant_new_string(tok));
+  portal_request("BindShortcuts",
+                 g_variant_new("(o@a(sa{sv})s@a{sv})", portal_session,
+                               g_variant_builder_end(&sc), "",
+                               g_variant_builder_end(&opt)),
+                 tok, portal_bound);
+  g_free(tok);
+}
+
+static void portal_session_made(guint32 code, GVariant *res) {
+  portal_lock(); /* the portal knows who we are by now */
+  GVariant *h = res && code == 0
+                    ? g_variant_lookup_value(res, "session_handle", NULL)
+                    : NULL;
+  if (h && (g_variant_is_of_type(h, G_VARIANT_TYPE_STRING) ||
+            g_variant_is_of_type(h, G_VARIANT_TYPE_OBJECT_PATH)))
+    portal_session = g_variant_dup_string(h, NULL);
+  if (h)
+    g_variant_unref(h);
+  if (!portal_session) {
+    portal_note = "the desktop's shortcut service did not answer";
+    g_message("velloreg: %s", portal_note);
+    sc_status();
+    return;
+  }
+  portal_bind();
+}
+
+static void on_portal_signal(GDBusConnection *c, const gchar *sender,
+                             const gchar *path, const gchar *iface,
+                             const gchar *sig, GVariant *p, gpointer d) {
+  (void)c;
+  (void)sender;
+  (void)path;
+  (void)iface;
+  (void)d;
+  if (g_str_equal(sig, "ShortcutsChanged") &&
+      g_variant_is_of_type(p, G_VARIANT_TYPE("(oa(sa{sv}))"))) {
+    const char *session = NULL;
+    GVariant *list = NULL;
+    g_variant_get(p, "(&o@a(sa{sv}))", &session, &list);
+    if (g_strcmp0(session, portal_session) == 0)
+      portal_read(list);
+    g_variant_unref(list);
+    return;
+  }
+  if (!g_str_equal(sig, "Activated") ||
+      !g_variant_is_of_type(p, G_VARIANT_TYPE("(osta{sv})")))
+    return;
+  const char *session = NULL, *id = NULL;
+  guint64 ts = 0;
+  GVariant *opts = NULL;
+  g_variant_get(p, "(&o&st@a{sv})", &session, &id, &ts, &opts);
+  if (g_strcmp0(session, portal_session) == 0) {
+    const char *tok = NULL;
+    g_clear_pointer(&activation_token, g_free);
+    if (g_variant_lookup(opts, "activation_token", "&s", &tok) && *tok)
+      activation_token = g_strdup(tok);
+    if (g_str_equal(id, actions[ACT_TRAY].id))
+      toggle_popup(PLACE_CENTER, 0, 0, FALSE);
+    else if (g_str_equal(id, actions[ACT_PIN].id))
+      pin_clipboard();
+    g_clear_pointer(&activation_token, g_free); /* unused if nothing opened */
+  }
+  g_variant_unref(opts);
+}
+
+static void portal_start(void) {
+  GError *e = NULL;
+  prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
+  portal_lock_timer = g_timeout_add_seconds(5, portal_lock_due, NULL);
+  char *addr = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, NULL, &e);
+  if (addr)
+    portal_bus = g_dbus_connection_new_for_address_sync(
+        addr,
+        G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+            G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
+        NULL, NULL, &e);
+  g_free(addr);
+  if (!portal_bus) {
+    g_message("velloreg: session bus: %s", e->message);
+    g_error_free(e);
+    portal_note = "no session bus";
+    portal_lock();
+    return;
+  }
+  /* Our app ID, first thing on this connection. Older portals lack this
+   * call; they guess the ID or go without. */
+  GVariant *r = g_dbus_connection_call_sync(
+      portal_bus, PORTAL_NAME, PORTAL_PATH,
+      "org.freedesktop.host.portal.Registry", "Register",
+      g_variant_new("(sa{sv})", APP_ID, NULL), NULL, G_DBUS_CALL_FLAGS_NONE,
+      3000, NULL, NULL);
+  if (r)
+    g_variant_unref(r);
+  r = g_dbus_connection_call_sync(
+      portal_bus, PORTAL_NAME, PORTAL_PATH, "org.freedesktop.DBus.Properties",
+      "Get", g_variant_new("(ss)", PORTAL_GS, "version"), G_VARIANT_TYPE("(v)"),
+      G_DBUS_CALL_FLAGS_NONE, 3000, NULL, NULL);
+  if (r) {
+    GVariant *v = NULL;
+    g_variant_get(r, "(v)", &v);
+    if (g_variant_is_of_type(v, G_VARIANT_TYPE_UINT32))
+      portal_version = g_variant_get_uint32(v);
+    g_variant_unref(v);
+    g_variant_unref(r);
+  }
+  if (!portal_version) {
+    portal_note = "this desktop has no global shortcut service";
+    g_message("velloreg: %s", portal_note);
+    portal_lock();
+    return;
+  }
+  g_dbus_connection_signal_subscribe(
+      portal_bus, PORTAL_NAME, PORTAL_GS, NULL, PORTAL_PATH, NULL,
+      G_DBUS_SIGNAL_FLAGS_NONE, on_portal_signal, NULL, NULL);
+  char *tok = portal_token(), *stok = portal_token();
+  GVariantBuilder opt;
+  g_variant_builder_init(&opt, G_VARIANT_TYPE_VARDICT);
+  g_variant_builder_add(&opt, "{sv}", "handle_token",
+                        g_variant_new_string(tok));
+  g_variant_builder_add(&opt, "{sv}", "session_handle_token",
+                        g_variant_new_string(stok));
+  portal_request("CreateSession",
+                 g_variant_new("(@a{sv})", g_variant_builder_end(&opt)), tok,
+                 portal_session_made);
+  g_free(tok);
+  g_free(stok);
+}
+
+/* Version 2 portals can show their own window to change the keys. */
+static gboolean portal_configure(void) {
+  if (!portal_ok || portal_version < 2 || !portal_session)
+    return FALSE;
+  g_dbus_connection_call(portal_bus, PORTAL_NAME, PORTAL_PATH, PORTAL_GS,
+                         "ConfigureShortcuts",
+                         g_variant_new("(osa{sv})", portal_session, "", NULL),
+                         NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
+  return TRUE;
+}
+
 /* ---- Notifications ---- */
 static void notify(const char *body) {
   if (!bus)
@@ -3729,6 +4311,7 @@ static void notify(const char *body) {
 }
 
 /* ---- Tray icon (StatusNotifierItem) ---- */
+#define MENU_PATH "/MenuBar" /* its menu, outside KDE (see menu_xml) */
 static const char sni_xml[] =
     "<node><interface name='org.kde.StatusNotifierItem'>"
     "<property name='Category' type='s' access='read'/>"
@@ -3886,7 +4469,7 @@ static GVariant *sni_prop(GDBusConnection *c, const gchar *sender,
   if (!g_strcmp0(prop, "ItemIsMenu"))
     return g_variant_new_boolean(FALSE);
   if (!g_strcmp0(prop, "Menu"))
-    return g_variant_new_object_path("/NO_DBUSMENU");
+    return g_variant_new_object_path(has_kwin ? "/NO_DBUSMENU" : MENU_PATH);
   if (!g_strcmp0(prop, "ToolTip"))
     return g_variant_new(
         "(s@a(iiay)ss)", tray_icon_name(),
@@ -3913,10 +4496,185 @@ static void watcher_appeared(GDBusConnection *c, const gchar *name,
       NULL, NULL);
 }
 
+/* A small menu for the tray icon outside KDE: GNOME's AppIndicator
+ * extension opens the menu on a click and only "activates" on a double
+ * click. Plasma keeps its click to open, right click for the settings. */
+static const char menu_xml[] =
+    "<node><interface name='com.canonical.dbusmenu'>"
+    "<property name='Version' type='u' access='read'/>"
+    "<property name='TextDirection' type='s' access='read'/>"
+    "<property name='Status' type='s' access='read'/>"
+    "<property name='IconThemePath' type='as' access='read'/>"
+    "<method name='GetLayout'><arg type='i' direction='in'/>"
+    "<arg type='i' direction='in'/><arg type='as' direction='in'/>"
+    "<arg type='u' direction='out'/><arg type='(ia{sv}av)' direction='out'/>"
+    "</method>"
+    "<method name='GetGroupProperties'><arg type='ai' direction='in'/>"
+    "<arg type='as' direction='in'/><arg type='a(ia{sv})' direction='out'/>"
+    "</method>"
+    "<method name='GetProperty'><arg type='i' direction='in'/>"
+    "<arg type='s' direction='in'/><arg type='v' direction='out'/></method>"
+    "<method name='Event'><arg type='i' direction='in'/>"
+    "<arg type='s' direction='in'/><arg type='v' direction='in'/>"
+    "<arg type='u' direction='in'/></method>"
+    "<method name='EventGroup'><arg type='a(isvu)' direction='in'/>"
+    "<arg type='ai' direction='out'/></method>"
+    "<method name='AboutToShow'><arg type='i' direction='in'/>"
+    "<arg type='b' direction='out'/></method>"
+    "<method name='AboutToShowGroup'><arg type='ai' direction='in'/>"
+    "<arg type='ai' direction='out'/><arg type='ai' direction='out'/>"
+    "</method>"
+    "<signal name='LayoutUpdated'><arg type='u'/><arg type='i'/></signal>"
+    "</interface></node>";
+
+enum { MENU_OPEN = 1, MENU_PIN, MENU_SEP, MENU_SETTINGS, MENU_QUIT };
+static const char *const menu_labels[] = {
+    NULL, "Open velloreg", "Pin the clipboard", NULL, "Settings…", "Quit"};
+
+static GVariant *menu_props(int id) {
+  GVariantBuilder b;
+  g_variant_builder_init(&b, G_VARIANT_TYPE_VARDICT);
+  if (id == 0)
+    g_variant_builder_add(&b, "{sv}", "children-display",
+                          g_variant_new_string("submenu"));
+  else if (id == MENU_SEP)
+    g_variant_builder_add(&b, "{sv}", "type",
+                          g_variant_new_string("separator"));
+  else
+    g_variant_builder_add(&b, "{sv}", "label",
+                          g_variant_new_string(menu_labels[id]));
+  return g_variant_builder_end(&b);
+}
+
+static GVariant *menu_item(int id) {
+  GVariantBuilder kids;
+  g_variant_builder_init(&kids, G_VARIANT_TYPE("av"));
+  if (id == 0)
+    for (int k = MENU_OPEN; k <= MENU_QUIT; k++)
+      g_variant_builder_add(&kids, "v", menu_item(k));
+  return g_variant_new("(i@a{sv}av)", id, menu_props(id), &kids);
+}
+
+static gboolean menu_run(gpointer d) {
+  switch (GPOINTER_TO_INT(d)) {
+  case MENU_OPEN:
+    toggle_popup(PLACE_CENTER, 0, 0, FALSE);
+    break;
+  case MENU_PIN:
+    pin_clipboard();
+    break;
+  case MENU_SETTINGS:
+    open_settings(NULL);
+    break;
+  case MENU_QUIT:
+    g_application_quit(G_APPLICATION(app));
+    break;
+  default:
+    break;
+  }
+  return G_SOURCE_REMOVE;
+}
+
+static void menu_method(GDBusConnection *c, const gchar *sender,
+                        const gchar *path, const gchar *iface,
+                        const gchar *method, GVariant *params,
+                        GDBusMethodInvocation *inv, gpointer d) {
+  (void)c;
+  (void)sender;
+  (void)path;
+  (void)iface;
+  (void)d;
+  if (g_str_equal(method, "GetLayout")) {
+    g_dbus_method_invocation_return_value(
+        inv, g_variant_new("(u@(ia{sv}av))", 1u, menu_item(0)));
+  } else if (g_str_equal(method, "GetGroupProperties")) {
+    GVariantIter *ids = NULL;
+    gint32 id;
+    g_variant_get(params, "(aias)", &ids, NULL);
+    GVariantBuilder b;
+    g_variant_builder_init(&b, G_VARIANT_TYPE("a(ia{sv})"));
+    while (g_variant_iter_next(ids, "i", &id))
+      if (id >= 0 && id <= MENU_QUIT)
+        g_variant_builder_add(&b, "(i@a{sv})", id, menu_props(id));
+    g_variant_iter_free(ids);
+    g_dbus_method_invocation_return_value(
+        inv, g_variant_new("(@a(ia{sv}))", g_variant_builder_end(&b)));
+  } else if (g_str_equal(method, "GetProperty")) {
+    gint32 id = 0;
+    const char *name = NULL;
+    g_variant_get(params, "(i&s)", &id, &name);
+    GVariant *props = menu_props(id >= 0 && id <= MENU_QUIT ? id : 0);
+    GVariant *v = g_variant_lookup_value(props, name, NULL);
+    g_variant_unref(g_variant_ref_sink(props));
+    if (v)
+      g_dbus_method_invocation_return_value(inv, g_variant_new("(v)", v));
+    else
+      g_dbus_method_invocation_return_dbus_error(
+          inv, "com.canonical.dbusmenu.Error", "no such property");
+    if (v)
+      g_variant_unref(v);
+  } else if (g_str_equal(method, "Event") ||
+             g_str_equal(method, "EventGroup")) {
+    GVariantIter *events = NULL;
+    gint32 id = 0;
+    const char *ev = NULL;
+    if (g_str_equal(method, "Event")) {
+      g_variant_get(params, "(i&svu)", &id, &ev, NULL, NULL);
+      if (g_str_equal(ev, "clicked")) /* after the menu has closed */
+        g_idle_add(menu_run, GINT_TO_POINTER(id));
+      g_dbus_method_invocation_return_value(inv, NULL);
+      return;
+    }
+    g_variant_get(params, "(a(isvu))", &events);
+    while (g_variant_iter_next(events, "(i&svu)", &id, &ev, NULL, NULL))
+      if (g_str_equal(ev, "clicked"))
+        g_idle_add(menu_run, GINT_TO_POINTER(id));
+    g_variant_iter_free(events);
+    g_dbus_method_invocation_return_value(inv, g_variant_new("(ai)", NULL));
+  } else if (g_str_equal(method, "AboutToShow")) {
+    g_dbus_method_invocation_return_value(inv, g_variant_new("(b)", FALSE));
+  } else if (g_str_equal(method, "AboutToShowGroup")) {
+    g_dbus_method_invocation_return_value(inv,
+                                          g_variant_new("(aiai)", NULL, NULL));
+  } else {
+    g_dbus_method_invocation_return_dbus_error(
+        inv, "org.freedesktop.DBus.Error.UnknownMethod", method);
+  }
+}
+
+static GVariant *menu_prop(GDBusConnection *c, const gchar *sender,
+                           const gchar *path, const gchar *iface,
+                           const gchar *prop, GError **err, gpointer d) {
+  (void)c;
+  (void)sender;
+  (void)path;
+  (void)iface;
+  (void)err;
+  (void)d;
+  if (!g_strcmp0(prop, "Version"))
+    return g_variant_new_uint32(3);
+  if (!g_strcmp0(prop, "TextDirection"))
+    return g_variant_new_string("ltr");
+  if (!g_strcmp0(prop, "Status"))
+    return g_variant_new_string("normal");
+  if (!g_strcmp0(prop, "IconThemePath"))
+    return g_variant_new_strv(NULL, 0);
+  return NULL;
+}
+
+static const GDBusInterfaceVTable menu_vtable = {
+    menu_method, menu_prop, NULL, {0}};
+
 static void sni_start(GDBusConnection *c) {
   icon_dir = g_build_filename(g_get_user_data_dir(), "icons", NULL);
   tray_icon_load();
   GDBusNodeInfo *info = g_dbus_node_info_new_for_xml(sni_xml, NULL);
+  if (!has_kwin) {
+    GDBusNodeInfo *mi = g_dbus_node_info_new_for_xml(menu_xml, NULL);
+    g_dbus_connection_register_object(c, MENU_PATH, mi->interfaces[0],
+                                      &menu_vtable, NULL, NULL, NULL);
+    g_dbus_node_info_unref(mi);
+  }
   g_dbus_connection_register_object(c, "/StatusNotifierItem",
                                     info->interfaces[0], &sni_vtable, NULL,
                                     NULL, NULL);
@@ -3970,8 +4728,7 @@ static gboolean autostart_set(gboolean on, char **why) {
   char *text = g_strdup_printf("[Desktop Entry]\n"
                                "Type=Application\n"
                                "Name=velloreg\n"
-                               "Comment=Pinned clipboard registers next to "
-                               "Klipper\n"
+                               "Comment=Pinned clipboard registers\n"
                                "Exec=%s\n"
                                "Icon=velloreg\n"
                                "Terminal=false\n"
@@ -4536,9 +5293,42 @@ static gboolean on_set_delete(GtkWidget *w, GdkEvent *e, gpointer d) {
   return TRUE;
 }
 
+/* The line under the shortcut buttons. */
+static void sc_status(void) {
+  if (!s_sc_msg || recording >= 0)
+    return;
+  if (kga_ok)
+    set_message(s_sc_msg, "click a shortcut to change it", TRUE);
+  else if (portal_ok && portal_version >= 2)
+    set_message(s_sc_msg,
+                "click a shortcut to change it in your desktop's "
+                "settings",
+                TRUE);
+  else if (portal_ok)
+    set_message(s_sc_msg,
+                "your desktop keeps these keys: change them in its "
+                "settings (GNOME: Settings › Apps › velloreg)",
+                TRUE);
+  else if (portal_note) {
+    char *m = g_strdup_printf("%s. Add a custom shortcut in your desktop's "
+                              "keyboard settings instead (see below)",
+                              portal_note);
+    set_message(s_sc_msg, m, FALSE);
+    g_free(m);
+  } else {
+    set_message(s_sc_msg, "asking the desktop for the shortcuts…", TRUE);
+  }
+}
+
 static void on_record(GtkButton *b, gpointer d) {
   (void)b;
-  record_start(GPOINTER_TO_INT(d));
+  if (kga_ok)
+    record_start(GPOINTER_TO_INT(d));
+  else if (portal_configure())
+    set_message(s_sc_msg, "change the keys in the window your desktop opened",
+                TRUE);
+  else
+    sc_status();
 }
 
 static void on_clear_shortcut(GtkButton *b, gpointer d) {
@@ -4602,7 +5392,7 @@ static void build_settings(void) {
   s_autostart = gtk_switch_new();
   g_signal_connect(s_autostart, "notify::active", G_CALLBACK(on_autostart),
                    NULL);
-  settings_row(p, "start at login", "adds velloreg to Plasma's autostart",
+  settings_row(p, "start at login", "starts velloreg when you log in",
                s_autostart);
   settings_row(p, "close after copying",
                "off: the popup stays open so you can copy several registers",
@@ -4619,7 +5409,8 @@ static void build_settings(void) {
                "a short notification when the tray icon or a shortcut pins",
                bool_switch(&cfg.notify_pin));
   settings_row(p, "clear secrets from the clipboard after (seconds)",
-               "secret registers are copied with Klipper's password hint and "
+               "secret registers are copied with a password hint (history "
+               "tools skip them) and "
                "removed again after this time",
                int_spin(&cfg.secret_secs));
   settings_row(p, "largest item to pin (MiB)",
@@ -4666,7 +5457,8 @@ static void build_settings(void) {
   Bind ob = {op, &cfg.opacity, BIND_INT};
   g_array_append_val(binds, ob);
   settings_row(p, "background opacity (%)", "lower shows more of the blur", op);
-  settings_row(p, "blur behind the popup", "needs KWin's Blur desktop effect",
+  settings_row(p, "blur behind the popup",
+               "KDE Plasma: needs KWin's Blur desktop effect",
                bool_switch(&cfg.blur));
   settings_row(p, "corner radius", NULL, int_spin(&cfg.radius));
   settings_row(p, "width", NULL, int_spin(&cfg.width));
@@ -4683,6 +5475,8 @@ static void build_settings(void) {
       "opens (or closes) the popup where the mouse is",
       "pins what is on the clipboard now, without opening anything"};
   for (int a = 0; a < N_ACTIONS; a++) {
+    if (a == ACT_POINTER && !has_kwin) /* only KWin reports the pointer */
+      continue;
     GtkWidget *b = hbox(4);
     actions[a].btn = gtk_button_new_with_label("");
     gtk_style_context_add_class(gtk_widget_get_style_context(actions[a].btn),
@@ -4690,28 +5484,39 @@ static void build_settings(void) {
     g_signal_connect(actions[a].btn, "clicked", G_CALLBACK(on_record),
                      GINT_TO_POINTER(a));
     gtk_box_pack_start(GTK_BOX(b), actions[a].btn, FALSE, FALSE, 0);
-    GtkWidget *clr = gtk_button_new_from_icon_name("edit-clear-symbolic",
-                                                   GTK_ICON_SIZE_BUTTON);
-    gtk_widget_set_tooltip_text(clr, "clear");
-    g_signal_connect(clr, "clicked", G_CALLBACK(on_clear_shortcut),
-                     GINT_TO_POINTER(a));
-    gtk_box_pack_start(GTK_BOX(b), clr, FALSE, FALSE, 0);
+    if (kga_ok) { /* the portal has no way to clear one */
+      GtkWidget *clr = gtk_button_new_from_icon_name("edit-clear-symbolic",
+                                                     GTK_ICON_SIZE_BUTTON);
+      gtk_widget_set_tooltip_text(clr, "clear");
+      g_signal_connect(clr, "clicked", G_CALLBACK(on_clear_shortcut),
+                       GINT_TO_POINTER(a));
+      gtk_box_pack_start(GTK_BOX(b), clr, FALSE, FALSE, 0);
+    }
     settings_row(p,
-                 a == ACT_PIN    ? "pin the clipboard"
-                 : a == ACT_TRAY ? "open next to the tray"
-                                 : "open at the mouse pointer",
-                 hints[a], b);
+                 a == ACT_PIN ? "pin the clipboard"
+                 : a == ACT_TRAY
+                     ? (has_kwin ? "open next to the tray" : "open velloreg")
+                     : "open at the mouse pointer",
+                 a == ACT_TRAY && !has_kwin ? "opens (or closes) the popup"
+                 : a == ACT_PIN && !dc_device
+                     ? "pins what is on the clipboard now (the popup opens "
+                       "for a moment to read it)"
+                     : hints[a],
+                 b);
   }
-  s_sc_msg = wrap_label(kga_ok ? "click a shortcut to change it"
-                               : "KDE's global shortcut service is not "
-                                 "available",
-                        kga_ok ? "hint" : "vr-error");
+  s_sc_msg = wrap_label("", "hint");
   g_object_set(s_sc_msg, "margin-top", 10, NULL);
   gtk_box_pack_start(GTK_BOX(p), s_sc_msg, FALSE, FALSE, 0);
+  sc_status();
   settings_heading(p, "// also in");
-  settings_row(p, "System Settings › Keyboard › Shortcuts",
-               "velloreg's shortcuts are regular KDE shortcuts",
-               button("open", G_CALLBACK(on_kde_shortcuts), NULL));
+  if (kga_ok)
+    settings_row(p, "System Settings › Keyboard › Shortcuts",
+                 "velloreg's shortcuts are regular KDE shortcuts",
+                 button("open", G_CALLBACK(on_kde_shortcuts), NULL));
+  settings_row(p, "a custom shortcut in your desktop's keyboard settings",
+               "works on any desktop: velloreg --toggle opens or closes the "
+               "popup, velloreg --pin pins the clipboard",
+               NULL);
   settings_heading(p, "// in the popup");
   settings_row(p, "Enter · Esc · ↓ · Ctrl+P · Ctrl+,",
                "copy the first match · close · go to the list · pin the "
@@ -4828,6 +5633,19 @@ static gboolean on_signal(gpointer d) {
   return G_SOURCE_CONTINUE;
 }
 
+static gboolean name_owned(const char *name) {
+  gboolean owned = FALSE;
+  GVariant *r = g_dbus_connection_call_sync(
+      bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
+      "org.freedesktop.DBus", "NameHasOwner", g_variant_new("(s)", name),
+      G_VARIANT_TYPE("(b)"), G_DBUS_CALL_FLAGS_NONE, 2000, NULL, NULL);
+  if (r) {
+    g_variant_get(r, "(b)", &owned);
+    g_variant_unref(r);
+  }
+  return owned;
+}
+
 static void on_startup(GApplication *a, gpointer d) {
   (void)d;
   g_application_hold(a);
@@ -4844,6 +5662,12 @@ static void on_startup(GApplication *a, gpointer d) {
     wl_display_roundtrip(wd);
     dc_start(dpy);
   }
+  if (!dc_device) /* GTK reads the clipboard instead */
+    g_signal_connect(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), "owner-change",
+                     G_CALLBACK(on_owner_change), NULL);
+  has_kwin = bus && name_owned("org.kde.KWin");
+  if (bus && !has_kwin) /* before the registers are loaded: see portal_lock */
+    portal_start();
 
   if (!g_file_test(cfg_path, G_FILE_TEST_EXISTS))
     config_save(); /* every option, with its default, ready to edit */
@@ -4856,9 +5680,17 @@ static void on_startup(GApplication *a, gpointer d) {
 
   if (bus) {
     sni_start(bus);
-    pointer_start();
-    shortcuts_start();
+    if (has_kwin) {
+      pointer_start();
+      shortcuts_start();
+    }
   }
+  g_message("velloreg %s: clipboard via %s, popup as %s, shortcuts via %s",
+            APP_VERSION, dc_device ? "data-control" : "GTK",
+            gtk_layer_is_supported() ? "a layer surface" : "a window",
+            kga_ok           ? "KDE"
+            : portal_version ? "the desktop portal"
+                             : "custom shortcuts only");
 }
 
 static void on_shutdown(GApplication *a, gpointer d) {

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=velloreg
-Comment=Pinned clipboard registers next to Klipper
+Comment=Pinned clipboard registers
 Exec=@BINDIR@/velloreg
 Icon=velloreg
 Terminal=false

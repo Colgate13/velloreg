@@ -1,10 +1,10 @@
-# velloreg - pinned clipboard registers for KDE Plasma
+# velloreg - pinned clipboard registers for KDE Plasma and GNOME
 #
 #   make            build ./velloreg (release, hardened)
 #   make help       list every target
 
 PROJECT  := velloreg
-VERSION  := 1.0.0
+VERSION  := 1.1.0
 SRC      := main.c
 BIN      := $(PROJECT)
 
@@ -23,6 +23,10 @@ LICENSE_DIR ?= $(PREFIX)/share/licenses/$(PROJECT)
 BINDIR    ?= $(PREFIX)/bin
 ICONDIR   ?= $(PREFIX)/share/icons/hicolor/scalable/apps
 AUTOSTART ?= $(HOME)/.config/autostart
+APPDIR    ?= $(PREFIX)/share/applications
+# The menu entry is named after the app ID, so desktops (GNOME) tie the
+# window and the shortcuts portal to it. Launching it opens the popup.
+MENU_ENTRY := com.velloware.velloreg.desktop
 ICONS     := assets/velloreg.svg assets/velloreg-tray.svg \
              assets/velloreg-tray-purple.svg assets/velloreg-tray-dark.svg
 
@@ -46,7 +50,7 @@ endif
 say = @printf '  \033[1;35m%-9s\033[0m %s\n' "$(1)" "$(2)"
 
 .DEFAULT_GOAL := all
-.PHONY: all debug run check-deps deps install link icons autostart uninstall \
+.PHONY: all debug run check-deps deps install link icons menu autostart uninstall \
         pkg-install deb format format-check lint clean help
 
 ## Build: release binary ./velloreg
@@ -80,15 +84,15 @@ check-deps:
 deps:
 	sudo apt-get install -y $(DEB_DEPS)
 
-## Install: copy the binary to ~/.local/bin, icons, autostart at login
-install: all icons autostart
+## Install: copy the binary to ~/.local/bin, icons, menu entry, autostart
+install: all icons menu autostart
 	$(call say,INSTALL,$(BINDIR)/$(BIN))
 	$(Q)install -d $(BINDIR)
 	$(Q)rm -f $(BINDIR)/$(BIN)
 	$(Q)install -m 755 $(BIN) $(BINDIR)/$(BIN)
 
 ## Install: symlink ~/.local/bin/velloreg to this checkout (for development)
-link: all icons autostart
+link: all icons menu autostart
 	$(call say,LINK,$(BINDIR)/$(BIN) -> $(CURDIR)/$(BIN))
 	$(Q)install -d $(BINDIR)
 	$(Q)ln -sfn $(CURDIR)/$(BIN) $(BINDIR)/$(BIN)
@@ -99,18 +103,33 @@ icons:
 	$(Q)install -d $(ICONDIR)
 	$(Q)install -m 644 $(ICONS) $(ICONDIR)/
 
+# $(call menu_entry,bindir,file): the app-menu entry, from velloreg.desktop
+define menu_entry
+	$(Q)sed -e 's|@BINDIR@|$(1)|g' -e '/^NoDisplay=/d' \
+		-e '/^X-KDE-autostart/d' -e '/^Exec=/s|$$| --toggle|' velloreg.desktop > $(2)
+	$(Q)printf 'Categories=Utility;\nKeywords=clipboard;klipper;pin;paste;\n' >> $(2)
+	$(Q)chmod 644 $(2)
+endef
+
+## Add velloreg to the app menu (GNOME needs it for global shortcuts)
+menu: velloreg.desktop
+	$(call say,MENU,$(APPDIR)/$(MENU_ENTRY))
+	$(Q)install -d $(APPDIR)
+	$(call menu_entry,$(BINDIR),$(APPDIR)/$(MENU_ENTRY))
+
 ## Start velloreg at login (~/.config/autostart/velloreg.desktop)
 autostart: velloreg.desktop
 	$(call say,AUTOSTART,$(AUTOSTART)/velloreg.desktop)
 	$(Q)install -d $(AUTOSTART)
 	$(Q)sed 's|@BINDIR@|$(BINDIR)|g' velloreg.desktop > $(AUTOSTART)/velloreg.desktop
 
-## Remove binary, icons and autostart entry (keeps ~/.velloreg and settings)
+## Remove binary, icons, menu entry and autostart (keeps ~/.velloreg and settings)
 uninstall:
 	$(call say,RM,$(BINDIR)/$(BIN) + icons + autostart)
 	$(Q)-$(BINDIR)/$(BIN) --quit 2>/dev/null || true
 	$(Q)rm -f $(BINDIR)/$(BIN) $(AUTOSTART)/velloreg.desktop \
-		$(addprefix $(ICONDIR)/,$(notdir $(ICONS)))
+		$(APPDIR)/$(MENU_ENTRY) $(addprefix $(ICONDIR)/,$(notdir $(ICONS)))
+
 
 ## Packaging: install under $(DESTDIR)$(PREFIX) (make pkg-install PREFIX=/usr)
 # Used by the .deb and by distro packages: binary, icons, a menu entry and the
@@ -121,12 +140,7 @@ pkg-install: all
 	$(Q)install -d $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps
 	$(Q)install -m 644 $(ICONS) $(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/
 	$(Q)install -d $(DESTDIR)$(PREFIX)/share/applications
-	$(Q)sed -e 's|@BINDIR@|$(PREFIX)/bin|g' -e '/^NoDisplay=/d' \
-		-e '/^X-KDE-autostart/d' velloreg.desktop \
-		> $(DESTDIR)$(PREFIX)/share/applications/velloreg.desktop
-	$(Q)printf 'Categories=Utility;\nKeywords=clipboard;klipper;pin;paste;\n' \
-		>> $(DESTDIR)$(PREFIX)/share/applications/velloreg.desktop
-	$(Q)chmod 644 $(DESTDIR)$(PREFIX)/share/applications/velloreg.desktop
+	$(call menu_entry,$(PREFIX)/bin,$(DESTDIR)$(PREFIX)/share/applications/$(MENU_ENTRY))
 	$(if $(LICENSE_DIR),$(Q)install -Dm 644 LICENSE $(DESTDIR)$(LICENSE_DIR)/LICENSE)
 
 DEB_ARCH = $(shell dpkg --print-architecture 2>/dev/null)
@@ -151,14 +165,16 @@ deb: all
 	  echo 'Maintainer: Velloware <54006467+Colgate13@users.noreply.github.com>'; \
 	  echo "Installed-Size: $$(du -sk $(DEB_ROOT)/usr | cut -f1)"; \
 	  echo "Depends: $$(cat build/depends)"; \
-	  echo 'Recommends: plasma-workspace'; \
+	  echo 'Suggests: gnome-shell-extension-appindicator'; \
 	  echo 'Section: utils'; \
 	  echo 'Priority: optional'; \
 	  echo 'Homepage: https://github.com/Colgate13/velloreg'; \
-	  echo 'Description: pinned clipboard registers for KDE Plasma'; \
-	  echo ' A tray icon next to Klipper that keeps what you always need: text,'; \
+	  echo 'Description: pinned clipboard registers for KDE Plasma and GNOME'; \
+	  echo ' A tray icon and a shortcut that keep what you always need: text,'; \
 	  echo ' images, files and secrets that stay out of the clipboard history.'; \
-	  echo ' Global shortcuts, opening at the mouse pointer and KWin blur.'; \
+	  echo ' On KDE Plasma it opens next to the tray or at the mouse, with KWin'; \
+	  echo ' blur. On GNOME it opens as a window, with shortcuts through the'; \
+	  echo ' desktop portal and a tray menu through the AppIndicator extension.'; \
 	} > $(DEB_ROOT)/DEBIAN/control
 	$(Q)dpkg-deb --root-owner-group -Zxz --build $(DEB_ROOT) $(DEB_FILE) >/dev/null
 

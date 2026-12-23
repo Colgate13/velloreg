@@ -2,13 +2,14 @@
 
 <img src="assets/banner.svg" alt="velloreg" width="100%">
 
-**Pinned clipboard registers for KDE Plasma.**
-A tray icon next to Klipper. One click or one shortcut opens it, another click
+**Pinned clipboard registers for KDE Plasma and GNOME.**
+One program, no extension: a tray icon or a shortcut opens it, another click
 copies.
 
 ![C17](https://img.shields.io/badge/C-17-bd93f9?style=flat-square&logo=c&logoColor=white)
 ![clang](https://img.shields.io/badge/built%20with-clang-282a36?style=flat-square&logo=llvm)
 ![KDE Plasma](https://img.shields.io/badge/KDE%20Plasma-6%20·%20Wayland-ff79c6?style=flat-square&logo=kde&logoColor=white)
+![GNOME](https://img.shields.io/badge/GNOME-Wayland-ff79c6?style=flat-square&logo=gnome&logoColor=white)
 ![single file](https://img.shields.io/badge/main.c-single%20file-50fa7b?style=flat-square)
 ![license](https://img.shields.io/badge/license-MIT-6272a4?style=flat-square)
 [![ci](https://img.shields.io/github/actions/workflow/status/Colgate13/velloreg/ci.yml?branch=main&style=flat-square&label=ci)](https://github.com/Colgate13/velloreg/actions/workflows/ci.yml)
@@ -56,6 +57,24 @@ r2   secret   github token
 r3   image    logo
 r4   files    q1 planning
 ```
+
+## KDE Plasma and GNOME
+
+The same program runs on both and uses what each desktop offers. It is not a
+Plasma widget or a GNOME extension.
+
+| | KDE Plasma 6 | GNOME |
+|---|---|---|
+| register list, search, copy, edit, images, files, secrets | yes | yes |
+| popup | next to the tray or **at the mouse**, with KWin blur | a window that GNOME places |
+| what you copied (the bar on top) | read in the background | read when the popup opens |
+| global shortcuts | KDE shortcuts, recorded in the settings | GNOME 48+: GNOME asks once to confirm them (change them in *Settings › Apps › velloreg*). Any version: a custom shortcut that runs `velloreg --toggle` |
+| tray icon | next to Klipper | with the AppIndicator extension (built into Ubuntu); a click opens a small menu |
+| open from the app menu | yes | yes |
+
+Why the differences: GNOME lets an app read the clipboard only while one of
+its windows has the focus, and does not let apps place their own windows or
+know where the mouse is. KDE offers all three.
 
 ## Features
 
@@ -106,13 +125,14 @@ r4   files    q1 planning
 | | tested with |
 |---|---|
 | OS | Debian 13 (trixie) |
-| Desktop | KDE Plasma 6.3 on **Wayland** (KWin) |
+| Desktop | KDE Plasma 6.3 on **Wayland** (KWin), GNOME 48 on Wayland |
 | Compiler | clang 19 |
 | Libraries | GTK 3.24, gtk-layer-shell 0.9, json-glib 1.10, wayland-client 1.23 |
 
-It should work on any distro with Plasma 6 on Wayland. On X11 or another
-desktop it still runs, but without the layer-shell popup, the blur, reading
-the clipboard and opening at the pointer.
+It should work on any distro with Plasma 6 on Wayland, and on GNOME on
+Wayland (tested with GNOME 48: shortcuts, clipboard, tray menu through the
+AppIndicator extension). On other desktops it falls back the same way as on
+GNOME.
 
 ## Install
 
@@ -122,11 +142,13 @@ Download the `.deb` from the [latest release](https://github.com/Colgate13/vello
 
 ```bash
 sudo apt install ./velloreg_*_amd64.deb
-velloreg &
 ```
 
-Then open the settings (right click on the tray icon) and turn on
-*start at login*.
+Open **velloreg** from the app menu, then the gear › *start at login*. On
+GNOME 48+ the first start asks you to confirm its shortcut
+(<kbd>Ctrl</kbd>+<kbd>Super</kbd>+<kbd>V</kbd>). On older GNOME, such as
+Ubuntu 24.04, add a custom shortcut in *Settings › Keyboard* that runs
+`velloreg --toggle`.
 
 ### From source
 
@@ -138,11 +160,14 @@ make install   # build, install to ~/.local/bin and start at login
 velloreg &     # start it now (later logins start it automatically)
 ```
 
-`make install` does three things:
+`make install` does four things:
 
 1. copies the binary to `~/.local/bin/velloreg`;
 2. installs the icons to `~/.local/share/icons/hicolor/scalable/apps/`;
-3. creates `~/.config/autostart/velloreg.desktop`, so it starts at login
+3. adds velloreg to the app menu
+   (`~/.local/share/applications/com.velloware.velloreg.desktop`; GNOME needs
+   it for the shortcuts);
+4. creates `~/.config/autostart/velloreg.desktop`, so it starts at login
    (the *start at login* switch in the settings turns this on and off).
 
 Use `make link` instead to symlink the binary to your checkout (handy while
@@ -152,8 +177,8 @@ hacking on it), or `make install PREFIX=/opt/velloreg` to install elsewhere.
 
 | action | how |
 |---|---|
-| open / close next to the tray | click the tray icon, <kbd>Meta</kbd>+<kbd>Ctrl</kbd>+<kbd>V</kbd>, or `velloreg --toggle` |
-| open / close at the mouse | <kbd>Meta</kbd>+<kbd>Alt</kbd>+<kbd>V</kbd>, or `velloreg --pointer` |
+| open / close | click the tray icon, <kbd>Meta</kbd>+<kbd>Ctrl</kbd>+<kbd>V</kbd> (GNOME: <kbd>Ctrl</kbd>+<kbd>Super</kbd>+<kbd>V</kbd>), the app menu, or `velloreg --toggle` |
+| open / close at the mouse (KDE) | <kbd>Meta</kbd>+<kbd>Alt</kbd>+<kbd>V</kbd>, or `velloreg --pointer` |
 | copy | click a register, or search and press <kbd>Enter</kbd> |
 | pin the clipboard | click the bar at the top, <kbd>Ctrl</kbd>+<kbd>P</kbd>, middle click the tray icon, or `velloreg --pin` |
 | store a new one | the `+` button |
@@ -235,9 +260,11 @@ Shortcuts are not in this file: like every KDE app's, they live in
   header before anything is decoded, and images over 40 megapixels are not
   previewed or pinned, so a tiny "decompression bomb" cannot eat the memory.
 - The process marks itself non-dumpable (`PR_SET_DUMPABLE=0`): no core dumps
-  and no `ptrace` from other processes of the same user.
-- Nothing on D-Bus exposes register contents. The tray interface only opens
-  the popup, pins or opens the settings; the pointer callback only moves the
+  and no `ptrace` from other processes of the same user. Outside KDE it stays
+  dumpable at startup only until the desktop portal has identified it (it
+  reads `/proc/<pid>/root` once), at most 5 seconds.
+- Nothing on D-Bus exposes register contents. The tray interface (and its
+  menu, outside KDE) only opens the popup, pins, opens the settings or quits; the pointer callback only moves the
   popup, and only while velloreg is waiting for it.
 - Pastes are written without blocking the UI, so a client that never reads its
   pipe cannot freeze the app.
@@ -249,9 +276,10 @@ make            build ./velloreg (release, hardened)
 make debug      build ./velloreg-debug with ASan, UBSan and test hooks
 make run        build and run in the foreground
 make deps       install build dependencies (apt)
-make install    install to ~/.local/bin, icons and autostart
+make install    install to ~/.local/bin, icons, app menu and autostart
 make link       same, but symlink the binary to this checkout
-make uninstall  remove binary, icons and autostart (keeps your data)
+make menu       add velloreg to the app menu only
+make uninstall  remove binary, icons, menu entry and autostart (keeps your data)
 make deb        build a .deb package (needs dpkg-dev)
 make pkg-install  install under DESTDIR/PREFIX, for distro packages
 make format     format with clang-format (LLVM style)
@@ -261,15 +289,17 @@ make help       list everything
 
 ## How it works
 
-Everything lives in `main.c`, split into sections:
+Everything lives in `main.c`, split into sections. At startup it checks what
+the desktop offers (the log says what it picked) and falls back when
+something is missing:
 
 | piece | how |
 |---|---|
-| tray icon | `StatusNotifierItem`, implemented directly on GDBus |
-| popup | GTK 3 + `gtk-layer-shell`, placed from the click coordinates |
+| tray icon | `StatusNotifierItem`, implemented directly on GDBus; outside KDE also a `com.canonical.dbusmenu` menu |
+| popup | GTK 3 + `gtk-layer-shell`, placed from the click coordinates; a plain window where layer-shell is missing (GNOME) |
 | blur | KWin's `org_kde_kwin_blur` protocol, with a rounded-corner region |
-| clipboard | `wlr-data-control` (the protocol Klipper uses) to copy and to read, with GTK as a fallback for copying text |
-| shortcuts | KDE's `kglobalaccel` over D-Bus |
+| clipboard | `wlr-data-control` (the protocol Klipper uses) to copy and to read; where it is missing (GNOME), GTK's clipboard, read while the popup has the focus |
+| shortcuts | KDE's `kglobalaccel` over D-Bus; elsewhere the XDG `GlobalShortcuts` portal |
 | mouse position | a one-line KWin script that reports `workspace.cursorPos` back over D-Bus (Wayland hides the pointer from apps) |
 | data | `json-glib`, atomic writes, `GFileMonitor` to reload |
 | single instance | `GApplication` (`com.velloware.velloreg`) |
