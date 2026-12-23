@@ -13,7 +13,7 @@ optdepends=('plasma-workspace: popup next to the tray or at the mouse, KDE short
             'xdg-desktop-portal-gnome: global shortcuts on GNOME 48+'
             'gnome-shell-extension-appindicator: tray icon on GNOME')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('62f55ab291a2ac0a88430ea1ca233ae986e8d58c14b4b3c551c3f2a1ce004b39')
+sha256sums=('0c87222f0c620487f4c6000696c6cd22f62914ae1962499fc26af87e1fe4d5fa')
 
 build() {
   cd "$pkgname-$pkgver"
